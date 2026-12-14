@@ -6,7 +6,23 @@ import { describe, it, expect } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { dirname, join } from 'node:path'
+import type { TaskEvent } from '../src/types.ts'
 import { parseTimestamp, parseLine, parseLines } from '../src/parser.ts'
+
+// 判别联合收窄辅助：按 kind 收窄事件（data 随之收窄到该 kind 的精确类型）。
+// strict + tsc 下访问 event.data.<字段> 必须先按 kind 收窄；判别联合无法经
+// 泛型 kind 参数自动收窄（TS 限制），故用类型守卫谓词，调用处写
+// `narrow(e, (x): x is Extract<TaskEvent,{kind:'gin'}> => x.kind === 'gin')`。
+function narrow<K extends TaskEvent['kind']>(
+  e: TaskEvent | null,
+  pred: (x: TaskEvent) => x is Extract<TaskEvent, { kind: K }>,
+): Extract<TaskEvent, { kind: K }> | null {
+  return e !== null && pred(e) ? e : null
+}
+const isKind =
+  <K extends TaskEvent['kind']>(kind: K) =>
+  (x: TaskEvent): x is Extract<TaskEvent, { kind: K }> =>
+    x.kind === kind
 
 const here = dirname(fileURLToPath(import.meta.url))
 const fixture = (name: string): string[] =>
@@ -62,11 +78,11 @@ describe('21 kind 正例（真实日志脱敏样本 → 期望事件全字段）
     })
   })
   it('sampler-chain', () => {
-    const e = parseLine(KINDS[6]!, NOW)
-    expect(e?.kind).toBe('sampler-chain')
-    expect(e && e.taskId).toBe(106882)
-    expect(e && e.data.chain).toContain('logits')
-    expect(e && e.data.chain).toContain('dist')
+    const e = narrow(parseLine(KINDS[6]!, NOW), isKind('sampler-chain'))
+    expect(e).not.toBeNull()
+    expect(e!.taskId).toBe(106882)
+    expect(e!.data.chain).toContain('logits')
+    expect(e!.data.chain).toContain('dist')
   })
   it('checkpoint-created', () => {
     expect(parseLine(KINDS[7]!, NOW)).toEqual({
@@ -141,27 +157,27 @@ describe('21 kind 正例（真实日志脱敏样本 → 期望事件全字段）
 })
 
 describe('gin 时长分支（04-task 分钟级已修 + 残留缺陷固化）', () => {
-  const ginAt = (line: string) => parseLine(line, NOW)
+  const ginSec = (line: string) => narrow(parseLine(line, NOW), isKind('gin'))?.data.seconds
   it('1m20s → 80（04-task 已修分钟级，真实行）', () => {
-    expect(ginAt(KINDS[20]!)?.data.seconds).toBe(80)
+    expect(ginSec(KINDS[20]!)).toBe(80)
   })
   it('1m0s → 60（真实行）', () => {
-    expect(ginAt(KINDS[21]!)?.data.seconds).toBe(60)
+    expect(ginSec(KINDS[21]!)).toBe(60)
   })
   it('1m10s → 70（04-task 已修，原意见书缺陷 A 样例）', () => {
-    expect(ginAt(KINDS[22]!)?.data.seconds).toBe(70)
+    expect(ginSec(KINDS[22]!)).toBe(70)
   })
   it('1h2m3s → 0（当前行为，残留缺陷：正则不含小时分量，待 04-task 后续批次）', () => {
-    expect(ginAt(KINDS[23]!)?.data.seconds).toBe(0)
+    expect(ginSec(KINDS[23]!)).toBe(0)
   })
   it('2m（无秒分量）→ 0（当前行为，残留缺陷：正则要求秒分量）', () => {
-    expect(ginAt(KINDS[24]!)?.data.seconds).toBe(0)
+    expect(ginSec(KINDS[24]!)).toBe(0)
   })
   it('GET /api/tags → inference=false（非推理端点只落原始日志）', () => {
-    const e = ginAt(KINDS[25]!)
-    expect(e?.kind).toBe('gin')
-    expect(e && e.data.method).toBe('GET')
-    expect(e && e.data.inference).toBe(false)
+    const e = narrow(parseLine(KINDS[25]!, NOW), isKind('gin'))
+    expect(e).not.toBeNull()
+    expect(e!.data.method).toBe('GET')
+    expect(e!.data.inference).toBe(false)
   })
 })
 
@@ -189,7 +205,7 @@ describe('反例（相似行 → null）', () => {
 describe('缺陷固化（当前行为，待修复）', () => {
   it('缺陷 A 残留：GIN 1h2m3s → seconds 0（待 04-task 后续批次补小时分量）', () => {
     // 当前行为，待修复：parser 分钟正则 /^(\d+)m(\d+(?:\.\d+)?)s?$/ 不含小时分量。
-    expect(parseLine(KINDS[23]!, NOW)?.data.seconds).toBe(0)
+    expect(narrow(parseLine(KINDS[23]!, NOW), isKind('gin'))?.data.seconds).toBe(0)
   })
   it('缺陷 B：sampler 参数行（带 ollama[] 前缀 + 缩进）→ null（extractMessage 吞空白后分支不可达，待 P2-4）', () => {
     // 当前行为，待修复：真实日志行 `ollama[4086349]:  repeat_last_n = 64...` 的
@@ -198,10 +214,10 @@ describe('缺陷固化（当前行为，待修复）', () => {
     expect(parseLine(DEFECTS[2]!, NOW)).toBeNull()
   })
   it('sampler-params-line 正例：无前缀带缩进行可达（对照缺陷 B）', () => {
-    const e = parseLine('        repeat_last_n = 64, repeat_penalty = 1.000', NOW)
-    expect(e?.kind).toBe('sampler-params-line')
-    expect(e && e.taskId).toBeNull()
-    expect(e && e.data.text).toBe('repeat_last_n = 64, repeat_penalty = 1.000')
+    const e = narrow(parseLine('        repeat_last_n = 64, repeat_penalty = 1.000', NOW), isKind('sampler-params-line'))
+    expect(e).not.toBeNull()
+    expect(e!.taskId).toBeNull()
+    expect(e!.data.text).toBe('repeat_last_n = 64, repeat_penalty = 1.000')
   })
   it('ts=null 行 → 事件仍返回但 ts 为 null（insertRawLine 会因 NOT NULL 抛错被吞）', () => {
     // 当前行为：畸形时间戳行 → 事件返回但 ts: null；index.js insertRawLine 的
@@ -214,9 +230,9 @@ describe('缺陷固化（当前行为，待修复）', () => {
   })
   it('NaN 行：init sampler took . ms → data.ms 为 NaN（parseFloat(".")，断言用 Number.isNaN）', () => {
     // JSON.stringify(NaN) → null，不能用全等比较（讨论书 §三.4 第 4 条）。
-    const e = parseLine(DEFECTS[1]!, NOW)
-    expect(e?.kind).toBe('init-sampler')
-    expect(e && Number.isNaN(e.data.ms)).toBe(true)
+    const e = narrow(parseLine(DEFECTS[1]!, NOW), isKind('init-sampler'))
+    expect(e).not.toBeNull()
+    expect(Number.isNaN(e!.data.ms)).toBe(true)
   })
 })
 
