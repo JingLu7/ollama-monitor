@@ -315,6 +315,9 @@ window.__ModuleLoader__.load({
       const [selectedTaskId, setSelectedTaskId] = React.useState(null);
       const [filter, setFilter] = React.useState('all'); // 'all' | 'today' | 'week'
       const [customRange, setCustomRange] = React.useState({ start: '', end: '' });
+      // P1-2（08-task A-3）：列表区 ref，供筛选切换回顶。声明在函数体顶部、与
+      // useState 并列（讨论书 §四.1）；client.js:4 已 require('react')，useRef 不缺引入。
+      const listRef = React.useRef(null);
 
       // Poll task list and stats
       React.useEffect(() => {
@@ -349,6 +352,18 @@ window.__ModuleLoader__.load({
         return () => { alive = false; clearInterval(poll); };
       }, [selectedTaskId, filter, customRange]);
 
+      // P1-2（08-task A-3）：筛选切换回顶。定稿写法（讨论书 §2.2 修正 + 深度研究书 §七）：
+      // ① 依赖只用 filter 字符串——不依赖 customRange 对象，自定义日期每敲一键生成新
+      //    对象，进依赖数组会敲一下抖一下；日期输入不触发回顶。
+      // ② 回顶放 filter 变化后的 effect 而非 onClick——setFilter 异步批处理，onClick 里
+      //    scrollTo 作用在旧 DOM；effect 在 commit 后跑，作用在新 filter 渲染后的容器上。
+      // ③ 7 天卡点击跳筛选（setFilter('custom')）也触发 filter 变化 → 回顶，语义正确。
+      // overflow-anchor 保持默认 auto，不显式设置（深度研究书 §六：本任务要稳住别跳，
+      // 与宿主 TextPreview 关 none 的方向相反，勿学）。
+      React.useEffect(() => {
+        listRef.current?.scrollTo({ top: 0 });
+      }, [filter]);
+
       // Group tasks by day for the list (must stay before any conditional return: hooks order).
       const groupedTasks = React.useMemo(() => {
         const groups = new Map();
@@ -365,94 +380,126 @@ window.__ModuleLoader__.load({
         return h(DetailView, { taskId: selectedTaskId, onBack: () => setSelectedTaskId(null) });
       }
 
-      return h('div', { style: { padding: 16, maxWidth: 760 } },
-        // Header
-        h('div', { style: { display: 'flex', alignItems: 'center', gap: 10, marginBottom: 16 } },
-          h('span', { style: {
-            width: 10, height: 10, borderRadius: '50%',
-            background: busy ? 'var(--dsw-alias-state-warn-primary)' : 'var(--dsw-alias-state-success-primary)',
-          } }),
-          h('span', { style: { fontSize: 18, fontWeight: 600, color: 'var(--dsw-alias-label-primary)' } }, 'Ollama 任务监控'),
-          h('span', { style: { fontSize: 13, color: 'var(--dsw-alias-label-secondary)' } }, busy ? '推理中' : '空闲'),
-        ),
+      // P1-2（08-task A-2）：根容器 flex 两段式——头部区固定 + 列表区独立滚动。
+      // 宿主依赖注释（防未来改回 vh，执行书 A-2 / 深度研究书 §三）：
+      // `height:100%` 依赖宿主给面板一个**有确定高度的 flex 列父级**——安装版
+      // dsh 0.2.2-rc.5 是 .mainPanel{flex:1;min-height:0}（AppFrame.module.css），
+      // 仓库版旧宿主是 .centerCol 直挂；若宿主把面板父级改成 content 高度，
+      // `100%` 失效需重新评估（可能回到视口单位或让宿主补 min-height:0）。
+      // **不要改回 `calc(100vh - header)`**——本面板顶边不是视口顶边，vh 基准在
+      // 窗口化桌面必然算错（意见书 §3.1）。
+      // 顶部留白（拍板 #3）：仅 darwin 加 --dsh-frame-top-clearance；Windows 宿主
+      // .frame 已 padding-top 自扣标题栏高（AppFrame.module.css:27-32），面板再加
+      // 会双算，故 Windows/Linux 不加（深度研究书 §四）。darwin/Windows 行为待有
+      // 对应环境补验（执行书 A-4）。
+      const isDarwin = typeof document !== 'undefined'
+        && document.documentElement.dataset.platform === 'darwin';
+      const rootPadding = isDarwin
+        ? { left: 16, right: 16, bottom: 16, paddingTop: 'calc(16px + var(--dsh-frame-top-clearance, 0px))' }
+        : 16;
 
-        // Filter bar
-        h('div', { style: { display: 'flex', gap: 8, marginBottom: 16, alignItems: 'center', flexWrap: 'wrap' } },
-          h('span', { style: { fontSize: 12, color: 'var(--dsw-alias-label-secondary)' } }, '筛选:'),
-          ...['all', 'today', 'week', 'custom'].map(f => h('button', {
-            key: f,
-            onClick: () => setFilter(f),
-            style: {
-              padding: '3px 10px', cursor: 'pointer', fontSize: 12, borderRadius: 6,
-              background: filter === f ? 'var(--dsw-alias-brand-primary)' : 'var(--dsw-alias-bg-layer-2)',
-              color: filter === f ? 'var(--dsw-alias-bg-base)' : 'var(--dsw-alias-label-primary)',
-              border: '1px solid var(--dsw-alias-border-l1)',
+      return h('div', { style: {
+        height: '100%',
+        boxSizing: 'border-box',
+        display: 'flex',
+        flexDirection: 'column',
+        padding: rootPadding,
+        maxWidth: 760,
+      } },
+        // ===== 头部区：flex none，永不滚（标题行 + 筛选栏 + 今日统计卡 + 7 天卡，全固定，拍板 #2）=====
+        h('div', { style: { flex: 'none' } },
+          // Header
+          h('div', { style: { display: 'flex', alignItems: 'center', gap: 10, marginBottom: 16 } },
+            h('span', { style: {
+              width: 10, height: 10, borderRadius: '50%',
+              background: busy ? 'var(--dsw-alias-state-warn-primary)' : 'var(--dsw-alias-state-success-primary)',
+            } }),
+            h('span', { style: { fontSize: 18, fontWeight: 600, color: 'var(--dsw-alias-label-primary)' } }, 'Ollama 任务监控'),
+            h('span', { style: { fontSize: 13, color: 'var(--dsw-alias-label-secondary)' } }, busy ? '推理中' : '空闲'),
+          ),
+
+          // Filter bar
+          h('div', { style: { display: 'flex', gap: 8, marginBottom: 16, alignItems: 'center', flexWrap: 'wrap' } },
+            h('span', { style: { fontSize: 12, color: 'var(--dsw-alias-label-secondary)' } }, '筛选:'),
+            ...['all', 'today', 'week', 'custom'].map(f => h('button', {
+              key: f,
+              onClick: () => setFilter(f),
+              style: {
+                padding: '3px 10px', cursor: 'pointer', fontSize: 12, borderRadius: 6,
+                background: filter === f ? 'var(--dsw-alias-brand-primary)' : 'var(--dsw-alias-bg-layer-2)',
+                color: filter === f ? 'var(--dsw-alias-bg-base)' : 'var(--dsw-alias-label-primary)',
+                border: '1px solid var(--dsw-alias-border-l1)',
+              },
+            }, f === 'all' ? '全部' : f === 'today' ? '今天' : f === 'week' ? '近7天' : '自定义')),
+            filter === 'custom' ? h('span', { style: { display: 'flex', gap: 4, alignItems: 'center' } },
+              h('input', {
+                type: 'date', value: customRange.start,
+                onChange: e => setCustomRange(r => ({ ...r, start: e.target.value })),
+                style: { fontSize: 12, padding: '2px 6px' },
+              }),
+              h('span', { style: { color: 'var(--dsw-alias-label-secondary)' } }, '至'),
+              h('input', {
+                type: 'date', value: customRange.end,
+                onChange: e => setCustomRange(r => ({ ...r, end: e.target.value })),
+                style: { fontSize: 12, padding: '2px 6px' },
+              }),
+            ) : null,
+          ),
+
+          // Today stats
+          stats ? h('div', { style: { ...S.card, cursor: 'default', marginBottom: 16 } },
+            h('div', { style: S.sectionTitle }, '今日统计'),
+            h('div', { style: { display: 'flex', gap: 16, flexWrap: 'wrap' } },
+              h(StatBlock, { label: '任务数', value: fmtNum(stats.today.taskCount) }),
+              h(StatBlock, { label: 'Prompt tokens', value: fmtNum(stats.today.promptTokens) }),
+              h(StatBlock, { label: '输出 tokens', value: fmtNum(stats.today.outputTokens) }),
+              h(StatBlock, { label: '缓存命中率', value: stats.today.taskCount > 0
+                ? ((stats.today.cacheHits / stats.today.taskCount) * 100).toFixed(0) + '%' : '—',
+                sub: `命中 ${stats.today.cacheHits} · 未命中 ${stats.today.cacheMisses}` }),
+              h(StatBlock, { label: '缓存读取', value: fmtNum(stats.today.cacheReadTokens) + ' tok' }),
+            ),
+          ) : null,
+
+          // 7-day stats
+          stats && stats.days && stats.days.length > 0 ? h('div', { style: { ...S.card, cursor: 'default', marginBottom: 16 } },
+            h('div', { style: S.sectionTitle }, '最近 7 天'),
+            stats.days.map(day => h('div', {
+              key: day.dayStart,
+              style: {
+                display: 'flex', gap: 12, padding: '6px 0',
+                borderBottom: '1px solid var(--dsw-alias-border-l1)',
+                fontSize: 12, flexWrap: 'wrap', cursor: 'pointer',
+              },
+              onClick: () => { setFilter('custom'); setCustomRange({ start: fmtDateInput(day.dayStart), end: fmtDateInput(day.dayStart) }); },
             },
-          }, f === 'all' ? '全部' : f === 'today' ? '今天' : f === 'week' ? '近7天' : '自定义')),
-          filter === 'custom' ? h('span', { style: { display: 'flex', gap: 4, alignItems: 'center' } },
-            h('input', {
-              type: 'date', value: customRange.start,
-              onChange: e => setCustomRange(r => ({ ...r, start: e.target.value })),
-              style: { fontSize: 12, padding: '2px 6px' },
-            }),
-            h('span', { style: { color: 'var(--dsw-alias-label-secondary)' } }, '至'),
-            h('input', {
-              type: 'date', value: customRange.end,
-              onChange: e => setCustomRange(r => ({ ...r, end: e.target.value })),
-              style: { fontSize: 12, padding: '2px 6px' },
-            }),
+              h('span', { style: { fontWeight: 600, color: 'var(--dsw-alias-label-primary)', minWidth: 60 } }, fmtDate(day.dayStart)),
+              h('span', { style: S.label }, `${day.taskCount} 任务`),
+              h('span', { style: S.label }, `prompt ${fmtNum(day.promptTokens)}`),
+              h('span', { style: S.label }, `输出 ${fmtNum(day.outputTokens)}`),
+              h('span', { style: { color: 'var(--dsw-alias-state-success-primary)' } },
+                `命中 ${day.taskCount > 0 ? ((day.cacheHits / day.taskCount) * 100).toFixed(0) : 0}%`),
+              h('span', { style: { color: 'var(--dsw-alias-state-error-primary)' } }, `未命中 ${day.cacheMisses}`),
+              day.truncated > 0 ? h('span', { style: { color: 'var(--dsw-alias-state-error-primary)' } }, `截断 ${day.truncated}`) : null,
+            )),
           ) : null,
         ),
 
-        // Today stats
-        stats ? h('div', { style: { ...S.card, cursor: 'default', marginBottom: 16 } },
-          h('div', { style: S.sectionTitle }, '今日统计'),
-          h('div', { style: { display: 'flex', gap: 16, flexWrap: 'wrap' } },
-            h(StatBlock, { label: '任务数', value: fmtNum(stats.today.taskCount) }),
-            h(StatBlock, { label: 'Prompt tokens', value: fmtNum(stats.today.promptTokens) }),
-            h(StatBlock, { label: '输出 tokens', value: fmtNum(stats.today.outputTokens) }),
-            h(StatBlock, { label: '缓存命中率', value: stats.today.taskCount > 0
-              ? ((stats.today.cacheHits / stats.today.taskCount) * 100).toFixed(0) + '%' : '—',
-              sub: `命中 ${stats.today.cacheHits} · 未命中 ${stats.today.cacheMisses}` }),
-            h(StatBlock, { label: '缓存读取', value: fmtNum(stats.today.cacheReadTokens) + ' tok' }),
-          ),
-        ) : null,
-
-        // 7-day stats
-        stats && stats.days && stats.days.length > 0 ? h('div', { style: { ...S.card, cursor: 'default', marginBottom: 16 } },
-          h('div', { style: S.sectionTitle }, '最近 7 天'),
-          stats.days.map(day => h('div', {
-            key: day.dayStart,
-            style: {
-              display: 'flex', gap: 12, padding: '6px 0',
-              borderBottom: '1px solid var(--dsw-alias-border-l1)',
-              fontSize: 12, flexWrap: 'wrap', cursor: 'pointer',
-            },
-            onClick: () => { setFilter('custom'); setCustomRange({ start: fmtDateInput(day.dayStart), end: fmtDateInput(day.dayStart) }); },
-          },
-            h('span', { style: { fontWeight: 600, color: 'var(--dsw-alias-label-primary)', minWidth: 60 } }, fmtDate(day.dayStart)),
-            h('span', { style: S.label }, `${day.taskCount} 任务`),
-            h('span', { style: S.label }, `prompt ${fmtNum(day.promptTokens)}`),
-            h('span', { style: S.label }, `输出 ${fmtNum(day.outputTokens)}`),
-            h('span', { style: { color: 'var(--dsw-alias-state-success-primary)' } },
-              `命中 ${day.taskCount > 0 ? ((day.cacheHits / day.taskCount) * 100).toFixed(0) : 0}%`),
-            h('span', { style: { color: 'var(--dsw-alias-state-error-primary)' } }, `未命中 ${day.cacheMisses}`),
-            day.truncated > 0 ? h('span', { style: { color: 'var(--dsw-alias-state-error-primary)' } }, `截断 ${day.truncated}`) : null,
-          )),
-        ) : null,
-
-        // Task list grouped by day
-        groupedTasks.length === 0
-          ? h('div', { style: { padding: 24, color: 'var(--dsw-alias-label-secondary)', textAlign: 'center' } }, '暂无任务数据')
-          : groupedTasks.map(([ds, dayTasks]) => h('div', { key: ds, style: { marginBottom: 16 } },
-              h('div', { style: { fontSize: 13, fontWeight: 600, marginBottom: 8, color: 'var(--dsw-alias-label-primary)' } },
-                `${fmtDate(ds)} (${dayTasks.length})`),
-              dayTasks.map(task => h(TaskCard, {
-                key: task.task_id,
-                task,
-                onClick: () => setSelectedTaskId(task.task_id),
-              })),
-            )),
+        // ===== 列表区：独立滚动（minHeight:0 必写——flex 子项默认 min-height:auto，
+        // 不写会撑破容器不滚，意见书 §3.2）=====
+        h('div', { ref: listRef, style: { flex: 1, minHeight: 0, overflowY: 'auto' } },
+          // Task list grouped by day
+          groupedTasks.length === 0
+            ? h('div', { style: { padding: 24, color: 'var(--dsw-alias-label-secondary)', textAlign: 'center' } }, '暂无任务数据')
+            : groupedTasks.map(([ds, dayTasks]) => h('div', { key: ds, style: { marginBottom: 16 } },
+                h('div', { style: { fontSize: 13, fontWeight: 600, marginBottom: 8, color: 'var(--dsw-alias-label-primary)' } },
+                  `${fmtDate(ds)} (${dayTasks.length})`),
+                dayTasks.map(task => h(TaskCard, {
+                  key: task.task_id,
+                  task,
+                  onClick: () => setSelectedTaskId(task.task_id),
+                })),
+              )),
+        ),
       );
     }
 
