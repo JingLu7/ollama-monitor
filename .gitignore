@@ -1,0 +1,5 @@
+node_modules/
+*.log
+!fixtures/*.log
+.DS_Store
+.atomcode/

@@ -1,0 +1,4 @@
+12月 31 23:59:59 ollama[123]: slot launch_slot_: id  0 | task 106882 | processing task, is_child = 0
+12月 31日 23:59:59 ollama[123]: slot      release: id  0 | task 106882 | stop processing: n_tokens = 219571, truncated = 0
+13月 45 10:00:00 ollama[123]: malformed month/day line
+2月 30 10:00:00 ollama[123]: malformed carry-over line

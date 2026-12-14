@@ -1,0 +1,701 @@
+/**
+ * Ollama task monitor Host service (SQLite edition).
+ *
+ * Follows `journalctl -u ollama -f`, parses every task-relevant line into a
+ * task state machine, persists to SQLite (survives code updates), keeps raw
+ * journal lines per task, and serves list/detail/stats over HTTP routes.
+ *
+ * Pure read-only monitoring; no agent tools.
+ */
+import { spawn } from 'node:child_process'
+import { networkInterfaces } from 'node:os'
+import { join } from 'node:path'
+import { Service } from '@deepseek-ai/cordis'
+import z from '@deepseek-ai/schemastery'
+import {
+  openDatabase, upsertTask, insertRawLine, queryTasks, countTasks, getTask, getRawLines,
+  deleteOldTasks, computeStats, migrateFromBak,
+} from './store.js'
+import { parseLine } from './parser.js'
+
+const ROUTE_LIST = '/api/ollama-monitor/tasks'
+const ROUTE_DETAIL = '/api/ollama-monitor/task'
+const ROUTE_STATS = '/api/ollama-monitor/stats'
+
+// P0-6 (05-task 执行书 A-3): v1 列表 limit 上限（《06》通用约定）。
+const V1_LIMIT_MAX = 1000
+// P0-6 (05-task 执行书 A-3): v1 status 过滤参数枚举（P0-2 落地 stale 后随《06》
+// 枚举扩展，本任务不处理）。
+const V1_STATUS_VALUES = new Set(['running', 'completed'])
+
+/**
+ * P0-6 (05-task 执行书 A-3-4 / 讨论书 §四.2 修正 5): Deprecation/Sunset 头集中
+ * 框架。本任务恒不发送任何弃用头（R2 定死）；将来启用时先按《06》修订后格式
+ * 实现——RFC 9745 要求 `Deprecation: @<unix秒>`（结构化日期），RFC 8594 要求
+ * `Sunset: <HTTP-date>`。集中一处，不散落。
+ */
+function deprecationHeaders() {
+  return {}
+}
+
+/**
+ * Follows the ollama journal, maintains a task state machine in SQLite,
+ * keeps raw journal lines per task, and serves snapshots over HTTP.
+ */
+export class OllamaMonitor extends Service {
+  static inject = ['webServer']
+  static Config = z.object({
+    retentionDays: z.number().min(1).max(90).default(7),
+    dbPath: z.string().default(''),
+    // P0-2: stale 兜底阈值（分钟）。min 1 防 0 导致刚启动全标 stale；
+    // max 1440 防配置笔误设成几天。Config 变化时 cordis 重建 Service 实例，无需热更新逻辑。
+    staleAfterMinutes: z.number().min(1).max(1440).default(30),
+  })
+
+  constructor(ctx, config) {
+    super(ctx, 'ollamaMonitor')
+    this.retentionMs = config.retentionDays * 24 * 60 * 60 * 1000
+    this.staleAfterMs = config.staleAfterMinutes * 60 * 1000
+    this.dbPath = config.dbPath !== '' ? config.dbPath
+      : join(process.env.HOME ?? '/tmp', '.dsh', 'storages', 'ollama_monitor.sqlite')
+
+    /** In-memory task state mirror: taskId -> task record (for live view). */
+    this.tasks = new Map()
+    /** Current busy state. */
+    this.busy = false
+    /** Local IPs for source classification. */
+    this.localIps = this.detectLocalIps()
+    /** Journal follower process. */
+    this.journalProc = null
+    /** Partial line buffer. */
+    this.journalBuffer = ''
+    /** Current task receiving sampler-params lines (no taskId on those lines). */
+    this.currentTaskId = null
+    /** Disposed flag. */
+    this.disposed = false
+
+    // Open SQLite and migrate old data.
+    this.db = openDatabase(this.dbPath)
+    this.migrateOldData()
+    this.loadRecentTasks()
+    // P0-2 启动收口（方案 D）：加载后立即清脏行 + 一次性 SQLite 收口窗口外脏行。
+    this.startupReconcile()
+
+    // Register HTTP routes.
+    ctx.effect(() => ctx.webServer.register({
+      kind: 'prefix', path: '/api/ollama-monitor',
+      handler: (req, res) => this.handleRoute(req, res),
+    }), 'ollama-monitor.routes')
+
+    // Start journal follower after init.
+    this.ctx.effect(() => () => { this.disposed = true; this.stopJournal() }, 'ollama-monitor.cleanup')
+  }
+
+  /** Async init: start journal following. */
+  async [Service.init]() {
+    this.startJournal()
+    // Periodic cleanup of old tasks.
+    this.cleanupTimer = setInterval(() => {
+      if (this.disposed) return
+      try { deleteOldTasks(this.db, Date.now() - this.retentionMs) } catch { /* ignore */ }
+    }, 60 * 60 * 1000)
+    this.ctx.effect(() => () => { clearInterval(this.cleanupTimer) }, 'ollama-monitor.cleanup-timer')
+
+    // P0-2: 每分钟扫描 stale（方案 D 的内存通道；与 cleanupTimer 同构）。
+    // 启动时已在 loadRecentTasks 后立即收口一次（见 startupReconcile），
+    // 这里只负责运行期新中断的任务。
+    this.staleTimer = setInterval(() => {
+      if (this.disposed) return
+      try { this.scanStale() } catch (e) { console.error('ollama-monitor: stale scan failed:', e?.message) }
+    }, 60 * 1000)
+    this.ctx.effect(() => () => { clearInterval(this.staleTimer) }, 'ollama-monitor.stale-timer')
+  }
+
+  /** Detect local IPv4 addresses. */
+  detectLocalIps() {
+    const ips = ['127.0.0.1', '::1']
+    for (const addrs of Object.values(networkInterfaces())) {
+      for (const addr of addrs ?? []) {
+        if (addr.family === 'IPv4' && !addr.internal) ips.push(addr.address)
+      }
+    }
+    return ips
+  }
+
+  /** Migrate old .bak JSON data from the storage domain into SQLite. */
+  migrateOldData() {
+    const bakDir = join(process.env.HOME ?? '/tmp', '.dsh', 'storages', 'ollama_monitor_tasks', 'tasks')
+    try {
+      const count = migrateFromBak(this.db, bakDir)
+      if (count > 0) console.log(`ollama-monitor: migrated ${count} tasks from old storage`)
+    } catch (error) {
+      console.error('ollama-monitor: migration failed:', error?.message)
+    }
+  }
+
+  /** Load recent tasks from SQLite into memory for the live view. */
+  loadRecentTasks() {
+    try {
+      const rows = queryTasks(this.db, { limit: 200 })
+      for (const row of rows) {
+        this.tasks.set(row.task_id, this.rowToTask(row))
+      }
+      // Determine busy state from running tasks.
+      this.busy = [...this.tasks.values()].some(t => t.status === 'running')
+    } catch (error) {
+      console.error('ollama-monitor: load failed:', error?.message)
+    }
+  }
+
+  /** Convert a SQLite row to a task object. */
+  rowToTask(row) {
+    return {
+      taskId: row.task_id,
+      // P0-6 (05-task 执行书 A-6 / 拍板①): v1.0 Task 字段集 41 字段，补
+      // createdAt 映射（DB 列 created_ts 已存在，store.js v3）。v1 与旧路径
+      // 都补——《06》Task 对象是共用规格，「只增字段不算破坏」。
+      // model/endpoint 暂缺（P1-4 起返回），updated_ts 不映射（《06》只要求 createdAt）。
+      createdAt: row.created_ts,
+      startTs: row.start_ts,
+      endTs: row.end_ts,
+      status: row.status,
+      // P0-2: 加载路径初始 lastEventTs = row.last_event_ts；旧行该列为 NULL 时
+      // 用 row.start_ts 兜底（不是加载时刻——深度研究书修订 #3：task 202041 类
+      // "start_ts 很旧"的脏行若按加载时刻会算成"刚活动过"而漏判）。
+      lastEventTs: row.last_event_ts ?? row.start_ts,
+      promptTokens: row.prompt_tokens,
+      cacheHit: row.cache_hit === null ? null : row.cache_hit === 1,
+      cacheNPast: row.cache_n_past,
+      cacheSource: row.cache_source,
+      prefillMs: row.prefill_ms,
+      prefillTokens: row.prefill_tokens,
+      prefillMsPerToken: row.prefill_ms_per_token,
+      prefillTokPerSec: row.prefill_tok_per_sec,
+      decodeMs: row.decode_ms,
+      decodeTokens: row.decode_tokens,
+      decodeMsPerToken: row.decode_ms_per_token,
+      decodeTokPerSec: row.decode_tok_per_sec,
+      totalMs: row.total_ms,
+      totalTokens: row.total_tokens,
+      truncated: row.truncated === null ? null : row.truncated === 1,
+      releaseNTokens: row.release_n_tokens,
+      liveGen: row.live_gen,
+      liveTg: row.live_tg,
+      httpStatus: row.http_status,
+      httpSeconds: row.http_seconds,
+      httpIp: row.http_ip,
+      httpMethod: row.http_method,
+      httpPath: row.http_path,
+      httpLocal: row.http_local === null ? null : row.http_local === 1,
+      memoryMiB: row.memory_mib,
+      memoryCheckpoints: row.memory_checkpoints,
+      samplerParams: row.sampler_params,
+      checkpointCount: row.checkpoint_count,
+      checkpointSizeMiB: row.checkpoint_size_mib,
+      graphsReused: row.graphs_reused,
+      graphReallocsSame: row.graph_reallocs_same,
+      graphReallocsChanged: row.graph_reallocs_changed,
+      slotId: row.slot_id,
+      nCtxSlot: row.n_ctx_slot,
+      nKeep: row.n_keep,
+      initSamplerMs: row.init_sampler_ms,
+    }
+  }
+
+  /** Start following the ollama journal. */
+  startJournal() {
+    this.journalProc = spawn('journalctl', ['-u', 'ollama', '-f', '-n', '0', '-o', 'short-iso', '--no-pager'], {
+      stdio: ['ignore', 'pipe', 'ignore'],
+    })
+    this.journalProc.stdout.setEncoding('utf8')
+    this.journalProc.stdout.on('data', (chunk) => {
+      this.journalBuffer += chunk
+      const lines = this.journalBuffer.split('\n')
+      this.journalBuffer = lines.pop() ?? ''
+      for (const line of lines) {
+        if (line.trim() !== '') this.processLine(line)
+      }
+    })
+    this.journalProc.on('error', (error) => {
+      console.error('ollama-monitor: journalctl failed:', error?.message)
+    })
+  }
+
+  /** Stop the journal follower. */
+  stopJournal() {
+    if (this.journalProc !== null) {
+      this.journalProc.kill()
+      this.journalProc = null
+    }
+  }
+
+  /** Process one journal line: update state machine + persist + store raw. */
+  processLine(line) {
+    const event = parseLine(line)
+    if (event === null) return
+
+    // Track current task for taskId-less lines (sampler params, GIN, prompt-mem).
+    if (event.taskId !== null) this.currentTaskId = event.taskId
+
+    const task = event.taskId !== null ? this.getOrCreateTask(event.taskId) : null
+
+    // P0-2: 每命中该任务刷新 lastEventTs（event.ts 为 null 时不刷新）。
+    // 活跃任务约 3 秒一行 n_gen 持续刷新；真正中断的任务不会再有后续行。
+    if (task !== null && event.ts !== null) task.lastEventTs = event.ts
+
+    switch (event.kind) {
+      case 'task-start':
+        if (task) { task.startTs = event.ts; task.status = 'running'; task.slotId = event.data.slotId ?? null; this.busy = true }
+        break
+      case 'new-prompt':
+        if (task) {
+          task.promptTokens = event.data.nTokens
+          task.nCtxSlot = event.data.nCtxSlot
+          task.nKeep = event.data.nKeep
+          task.slotId = event.data.slotId ?? task.slotId
+        }
+        break
+      case 'cache-hit':
+        if (task) { task.cacheHit = true; task.cacheNPast = event.data.nPast; task.cacheSource = 'checkpoint' }
+        break
+      case 'cache-miss':
+        if (task) { task.cacheHit = false; task.cacheNPast = 0; task.cacheSource = 'swa' }
+        break
+      case 'cached-tokens':
+        if (task) task.cachedTokens = event.data.nTokens
+        break
+      case 'init-sampler':
+        if (task) task.initSamplerMs = event.data.ms
+        break
+      case 'sampler-chain':
+        if (task) task.samplerChain = event.data.chain
+        break
+      case 'sampler-params-line':
+        // Accumulate sampler params for the current task.
+        if (this.currentTaskId !== null) {
+          const t = this.tasks.get(this.currentTaskId)
+          if (t !== undefined) {
+            t.samplerParams = t.samplerParams ? t.samplerParams + '\n' + event.data.text : event.data.text
+          }
+        }
+        break
+      case 'checkpoint-created':
+        if (task) {
+          task.checkpointCount = event.data.total
+          task.checkpointSizeMiB = event.data.sizeMiB
+        }
+        break
+      case 'checkpoint-erased':
+      case 'checkpoint-invalidated':
+        // Informational; raw lines capture these.
+        break
+      case 'prompt-eval':
+        if (task) {
+          task.prefillMs = event.data.ms
+          task.prefillTokens = event.data.tokens
+          task.prefillMsPerToken = event.data.msPerToken
+          task.prefillTokPerSec = event.data.tokPerSec
+        }
+        break
+      case 'eval':
+        if (task) {
+          task.decodeMs = event.data.ms
+          task.decodeTokens = event.data.tokens
+          task.decodeMsPerToken = event.data.msPerToken
+          task.decodeTokPerSec = event.data.tokPerSec
+        }
+        break
+      case 'total':
+        if (task) { task.totalMs = event.data.ms; task.totalTokens = event.data.tokens }
+        break
+      case 'n-gen':
+        if (task) { task.liveGen = event.data.nGen; task.liveTg = event.data.tg }
+        break
+      case 'graphs-reused':
+        if (task) task.graphsReused = event.data.count
+        break
+      case 'graph-reallocs':
+        if (task) { task.graphReallocsSame = event.data.same; task.graphReallocsChanged = event.data.changed }
+        break
+      case 'release':
+        if (task) {
+          // P0-2 stale 终态守卫（深度研究书修订 #4）：stale 是终态，任何后续事件
+          // 不得翻转状态。迟到 release（含 P0-1 补拉回放）属"幽灵行"——字段补全
+          // 允许（endTs 不被改写），status 不改写。
+          // 适用面注记：真正无 release 的场景是"ollama 进程重启 / slot 被杀 /
+          // 监控断档错过 release"三类；客户端断连（abort）ollama 仍打 release，
+          // 不靠 stale（深度研究书 §4 实测）。
+          if (task.status === 'stale') {
+            // 只补字段（信息补全允许），不改 status、不改 endTs（终态守卫）。
+            task.truncated = event.data.truncated
+            task.releaseNTokens = event.data.nTokens
+          } else {
+            task.endTs = event.ts
+            task.truncated = event.data.truncated
+            task.releaseNTokens = event.data.nTokens
+            task.status = 'completed'
+            // Determine cache hit from cached tokens vs prompt tokens.
+            if (task.cacheHit === null && task.cachedTokens !== null && task.promptTokens !== null && task.promptTokens > 0) {
+              const ratio = task.cachedTokens / task.promptTokens
+              task.cacheHit = ratio > 0.5
+              task.cacheNPast = task.cacheHit ? task.cachedTokens : 0
+              task.cacheSource = 'ratio'
+            }
+            this.checkBusy()
+          }
+        }
+        break
+      case 'idle':
+        this.busy = false
+        break
+      case 'gin': {
+        const target = this.getMostRecentActiveTask(event.ts)
+        if (target !== null) {
+          target.httpStatus = event.data.status
+          target.httpSeconds = event.data.seconds
+          target.httpIp = event.data.ip
+          target.httpMethod = event.data.method
+          target.httpPath = event.data.path
+          target.httpLocal = this.localIps.includes(event.data.ip)
+          this.persistTask(target)
+        }
+        break
+      }
+      case 'prompt-mem': {
+        const target = this.getMostRecentActiveTask(event.ts)
+        if (target !== null) {
+          if (target.memoryMiB === null || event.data.mib > target.memoryMiB) {
+            target.memoryMiB = event.data.mib
+            target.memoryCheckpoints = event.data.checkpoints
+            this.persistTask(target)
+          }
+        }
+        break
+      }
+    }
+
+    // Persist to SQLite (fire-and-forget; errors logged).
+    if (task !== null) this.persistTask(task)
+    // Store raw line for the current task.
+    if (this.currentTaskId !== null) {
+      try { insertRawLine(this.db, this.currentTaskId, event.ts, line) } catch { /* ignore */ }
+    }
+  }
+
+  /** Get or create a task record. */
+  getOrCreateTask(taskId) {
+    let task = this.tasks.get(taskId)
+    if (task === undefined) {
+      const now = Date.now()
+      task = {
+        taskId, startTs: 0, endTs: null, status: 'running',
+        // P0-2: 初始 lastEventTs = 创建时刻（第一条事件到达时；加载路径见 rowToTask）。
+        lastEventTs: now,
+        promptTokens: null, cacheHit: null, cacheNPast: null, cacheSource: null,
+        prefillMs: null, prefillTokens: null, prefillMsPerToken: null, prefillTokPerSec: null,
+        decodeMs: null, decodeTokens: null, decodeMsPerToken: null, decodeTokPerSec: null,
+        totalMs: null, totalTokens: null, truncated: null, releaseNTokens: null,
+        liveGen: null, liveTg: null,
+        httpStatus: null, httpSeconds: null, httpIp: null, httpMethod: null, httpPath: null, httpLocal: null,
+        memoryMiB: null, memoryCheckpoints: null,
+        samplerParams: null, samplerChain: null,
+        checkpointCount: null, checkpointSizeMiB: null,
+        graphsReused: null, graphReallocsSame: null, graphReallocsChanged: null,
+        slotId: null, nCtxSlot: null, nKeep: null, initSamplerMs: null,
+        cachedTokens: null,
+        createdTs: now,
+      }
+      this.tasks.set(taskId, task)
+    }
+    return task
+  }
+
+  /** Get the most recent task whose start is within a time window before `ts`.
+   *  GIN/prompt-mem lines arrive after release, so match by recency, not status.
+   *
+   *  P0-4 A-0 前提注释（执行书 §二 A-0）：GIN/prompt-mem 时间窗匹配基于
+   *  NUM_PARALLEL=1（单 slot 串行）前提；本机已实证 override.conf
+   *  OLLAMA_NUM_PARALLEL=1（讨论书 §二）。并发调大后必须改用精确关联
+   *  （P0-4 精确化批：30s 窗「最近 release 且未挂过」+ end_ts 匹配），
+   *  否则归属不可靠——密集任务下「最近开始」会指到下一个任务。 */
+  getMostRecentActiveTask(ts) {
+    const windowMs = 120_000 // 2 minutes
+    let mostRecent = null
+    for (const task of this.tasks.values()) {
+      if (ts !== undefined && task.startTs < ts - windowMs) continue
+      if (mostRecent === null || task.startTs > mostRecent.startTs) mostRecent = task
+    }
+    return mostRecent
+  }
+
+  /** Check if any task is still running. */
+  checkBusy() {
+    this.busy = [...this.tasks.values()].some(t => t.status === 'running')
+  }
+
+  /**
+   * P0-2: 扫描内存中卡死的 running 任务，置 stale。
+   * 判据：status === 'running' 且 now - lastEventTs > staleAfterMs（严格大于，
+   * SM-2d：恰好等于阈值时不置 stale）。
+   * 置 stale 后主动调一次 checkBusy（深度研究书 §6.1：修正意见书 §2.4"不动 busy"
+   * 与验收 2 的矛盾——不发 idle 场景下 busy 不能残留 true）。
+   * nowMs 可注入，便于测试（与 parseTimestamp(line, now) 手法一致）。
+   */
+  scanStale(nowMs = Date.now()) {
+    let changed = false
+    for (const task of this.tasks.values()) {
+      if (task.status !== 'running') continue
+      if (nowMs - task.lastEventTs > this.staleAfterMs) {
+        task.status = 'stale'
+        // endTs = lastEventTs（最后可观测活动时间；真实结束时间不可知，意见书 §2.2）。
+        task.endTs = task.lastEventTs
+        changed = true
+        this.persistTask(task)
+      }
+    }
+    // 置 stale 后归位 busy（checkBusy 只认 running，自然把 busy 压回）。
+    if (changed) this.checkBusy()
+    return changed
+  }
+
+  /**
+   * P0-2 启动收口（方案 D，讨论书 §六定稿）：
+   * ① loadRecentTasks 后立即跑一次 scanStale（不等 1 分钟定时器），把加载进来的
+   *    脏行当场清掉；② SQLite 一次性收口窗口外脏行（只跑一次，不是每分钟）。
+   * 活的保留并复活 busy、脏的置 stale；不采用"不复活 busy"（讨论书 §3.2 风险 2）。
+   */
+  startupReconcile(nowMs = Date.now()) {
+    // 内存通道：加载进来的 running 行按 lastEventTs 收口。
+    this.scanStale(nowMs)
+    // SQLite 通道：收口 loadRecentTasks 200 条窗口之外的历史脏行。
+    // NOT IN 防误杀"刚加载、还在跑、lastEventTs 还没刷新"的活任务（深度研究书修订 #2）。
+    // end_ts 用 start_ts 近似（真实结束时间不可知，意见书 §2.2 已声明语义）。
+    try {
+      const liveIds = [...this.tasks.values()]
+        .filter(t => t.status === 'running')
+        .map(t => t.taskId)
+      const cutoff = nowMs - this.staleAfterMs
+      const params = [nowMs, cutoff, ...liveIds]
+      const placeholders = liveIds.length > 0 ? liveIds.map(() => '?').join(',') : 'NULL'
+      const sql = liveIds.length > 0
+        ? `UPDATE tasks SET status='stale', end_ts=start_ts, updated_ts=? WHERE status='running' AND end_ts IS NULL AND start_ts < ? AND task_id NOT IN (${placeholders})`
+        : `UPDATE tasks SET status='stale', end_ts=start_ts, updated_ts=? WHERE status='running' AND end_ts IS NULL AND start_ts < ?`
+      const info = this.db.prepare(sql).run(...params)
+      if (info.changes > 0) console.log(`ollama-monitor: sqlite reconcile marked ${info.changes} stale task(s)`)
+    } catch (error) {
+      console.error('ollama-monitor: sqlite reconcile failed:', error?.message)
+    }
+    // 收口后归位 busy。
+    this.checkBusy()
+  }
+
+  /** Persist a task to SQLite. */
+  persistTask(task) {
+    if (this.disposed) return
+    try {
+      upsertTask(this.db, {
+        taskId: task.taskId,
+        startTs: task.startTs,
+        endTs: task.endTs,
+        status: task.status,
+        promptTokens: task.promptTokens,
+        cacheHit: task.cacheHit === null ? null : (task.cacheHit ? 1 : 0),
+        cacheNPast: task.cacheNPast,
+        cacheSource: task.cacheSource,
+        prefillMs: task.prefillMs,
+        prefillTokens: task.prefillTokens,
+        prefillMsPerToken: task.prefillMsPerToken,
+        prefillTokPerSec: task.prefillTokPerSec,
+        decodeMs: task.decodeMs,
+        decodeTokens: task.decodeTokens,
+        decodeMsPerToken: task.decodeMsPerToken,
+        decodeTokPerSec: task.decodeTokPerSec,
+        totalMs: task.totalMs,
+        totalTokens: task.totalTokens,
+        truncated: task.truncated === null ? null : (task.truncated ? 1 : 0),
+        releaseNTokens: task.releaseNTokens,
+        liveGen: task.liveGen,
+        liveTg: task.liveTg,
+        httpStatus: task.httpStatus,
+        httpSeconds: task.httpSeconds,
+        httpIp: task.httpIp,
+        httpMethod: task.httpMethod,
+        httpPath: task.httpPath,
+        httpLocal: task.httpLocal === null ? null : (task.httpLocal ? 1 : 0),
+        memoryMiB: task.memoryMiB,
+        memoryCheckpoints: task.memoryCheckpoints,
+        samplerParams: task.samplerParams,
+        checkpointCount: task.checkpointCount,
+        checkpointSizeMiB: task.checkpointSizeMiB,
+        graphsReused: task.graphsReused,
+        graphReallocsSame: task.graphReallocsSame,
+        graphReallocsChanged: task.graphReallocsChanged,
+        slotId: task.slotId,
+        nCtxSlot: task.nCtxSlot,
+        nKeep: task.nKeep,
+        initSamplerMs: task.initSamplerMs,
+        lastEventTs: task.lastEventTs,
+        createdTs: task.createdTs,
+      })
+    } catch (error) {
+      console.error('ollama-monitor: persist failed:', error?.message)
+    }
+  }
+
+  /** Route dispatch. */
+  handleRoute(req, res) {
+    dispatchRoute(req, res, {
+      db: this.db,
+      busy: this.busy,
+      retentionMs: this.retentionMs,
+      rowToTask: (row) => this.rowToTask(row),
+    })
+  }
+}
+
+/**
+ * P0-6 (05-task 执行书 A-2/A-3/A-4): 纯路由分发函数（形状约束：不掺 Service
+ * 状态，将来原样搬进 src/host/routes.ts）。
+ *
+ * 前缀归一：剥前导 `/api/ollama-monitor`，再剥可选 `/v1` 段，得到 sub
+ * （`/tasks`、`/task/<id>`、`/tasks/<id>`、`/stats`，或空/未知）。
+ * 剥完为空或未知 → 404。
+ *
+ * 版本开关 `versioned`（是否剥掉了 /v1）——v1 与旧路径的差异**只允许 3 处**
+ * 走这个开关（讨论书 §四.2 修正 3 实现纪律）：
+ *   ① 列表响应加 `total`（A-4）；
+ *   ② 参数校验（v1 严格 400 / 旧路径宽松现状）（A-3）；
+ *   ③ 404 响应体（v1 `{error}` + Content-Type / 旧路径空 body）（A-3）。
+ * 另有两处拍板说明的预期内差异：500 响应头补 Cache-Control（A-3-3）、
+ * rowToTask 新增 createdAt（A-6，新旧都补）。除此之外 v1 无任何其他行为差异。
+ */
+export function dispatchRoute(req, res, deps) {
+  const { db, busy, retentionMs, rowToTask } = deps
+  const url = new URL(req.url, 'http://localhost')
+  const send = (data) => {
+    res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', 'Access-Control-Allow-Origin': '*' })
+    res.end(JSON.stringify(data))
+  }
+  // A-3-3: 500 分支补 Cache-Control: no-store（《06》「所有响应 no-store」既有
+  // 缺口，拍板说明的唯一预期内旧路径变化；不触碰响应体）。
+  const sendError = (status, data) => {
+    res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }).end(JSON.stringify(data))
+  }
+  // A-3-2: 404 响应体走版本开关——v1 带 {error} body，旧路径维持现状空 body。
+  const notFound = (versioned) => {
+    if (versioned) {
+      res.writeHead(404, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', ...deprecationHeaders() })
+        .end(JSON.stringify({ error: 'task not found' }))
+    } else {
+      res.writeHead(404).end()
+    }
+  }
+
+  // A-2-1: 前缀归一。剥 /api/ollama-monitor 与可选 /v1 段。
+  let rest = url.pathname
+  if (rest === '/api/ollama-monitor' || rest.startsWith('/api/ollama-monitor/')) {
+    rest = rest.slice('/api/ollama-monitor'.length) || '/'
+  }
+  let versioned = false
+  if (rest === '/v1' || rest.startsWith('/v1/')) {
+    versioned = true
+    rest = rest.slice(3) || '/'
+  }
+  // 剥完为空（/v1、/v1/）→ 404。
+  if (rest === '' || rest === '/') { notFound(versioned); return }
+
+  if (rest === '/tasks') {
+    // ---- 列表 ----
+    // A-3-1: v1 参数校验（旧路径维持宽松现状）。
+    let limit, offset, dayStart, dayEnd, status
+    try {
+      ;({ limit, offset, dayStart, dayEnd, status } = parseListParams(url.searchParams, versioned))
+    } catch (e) {
+      sendError(400, { error: e.message })
+      return
+    }
+    try {
+      const rows = queryTasks(db, { limit, offset, dayStart, dayEnd, status })
+      const body = { tasks: rows.map(r => rowToTask(r)), busy, timestamp: Date.now() }
+      // A-4: total 只出现在 v1（两段式：COUNT 与分页同 WHERE）。
+      if (versioned) body.total = countTasks(db, { dayStart, dayEnd, status })
+      send(body)
+    } catch (error) {
+      sendError(500, { error: error.message })
+    }
+    return
+  }
+
+  if (rest === '/stats') {
+    try {
+      const stats = computeStats(db, { retentionMs })
+      send({ ...stats, busy, timestamp: Date.now() })
+    } catch (error) {
+      sendError(500, { error: error.message })
+    }
+    return
+  }
+
+  // A-2-3: 详情分支——单数 /task/<id> 与复数 /tasks/<id> 映射同一 handler。
+  // 判定顺序保持现状语义：不放宽匹配（放宽会互相吞）。
+  let taskId = null
+  let idStr = null
+  if (rest.startsWith('/task/')) {
+    idStr = rest.slice('/task/'.length)
+  } else if (rest.startsWith('/tasks/')) {
+    idStr = rest.slice('/tasks/'.length)
+  }
+  if (idStr !== null) {
+    taskId = parseInt(idStr, 10)
+    if (isNaN(taskId)) { notFound(versioned); return }
+    try {
+      const row = getTask(db, taskId)
+      if (row === null) { notFound(versioned); return }
+      const raw = getRawLines(db, taskId)
+      send({ task: rowToTask(row), raw: raw.map(r => ({ ts: r.ts, line: r.line })) })
+    } catch (error) {
+      sendError(500, { error: error.message })
+    }
+    return
+  }
+
+  notFound(versioned)
+}
+
+/**
+ * P0-6 (05-task 执行书 A-3-1): 列表参数解析。
+ * versioned=false（旧路径）：维持现状宽松行为（limit=abc → NaN 进 SQL → 500；
+ * limit=-5 → 静默全表），守住验收口径 1。
+ * versioned=true（v1）：严格校验——limit 非整数/NaN/负数/0 → 400；> 1000 →
+ * clamp（《06》上限）；offset 非整数/NaN/负数 → 400；dayStart/dayEnd 传了但
+ * 非整数 → 400；status 非 running/completed → 400（枚举随路线图扩展）。
+ * 返回 { error } 形式的 400 由调用方处理；本函数抛 Error（message 即 {error} 文案）。
+ */
+function parseListParams(searchParams, versioned) {
+  const rawLimit = searchParams.get('limit') ?? '100'
+  const rawOffset = searchParams.get('offset') ?? '0'
+  const rawDayStart = searchParams.get('dayStart')
+  const rawDayEnd = searchParams.get('dayEnd')
+  const rawStatus = searchParams.get('status')
+
+  let limit = parseInt(rawLimit, 10)
+  let offset = parseInt(rawOffset, 10)
+
+  if (versioned) {
+    if (!Number.isInteger(limit) || limit < 1) throw new Error('invalid limit')
+    if (limit > V1_LIMIT_MAX) limit = V1_LIMIT_MAX
+    if (!Number.isInteger(offset) || offset < 0) throw new Error('invalid offset')
+  }
+
+  const dayStart = rawDayStart !== null ? parseInt(rawDayStart, 10) : null
+  const dayEnd = rawDayEnd !== null ? parseInt(rawDayEnd, 10) : null
+  if (versioned) {
+    if (dayStart !== null && !Number.isInteger(dayStart)) throw new Error('invalid dayStart')
+    if (dayEnd !== null && !Number.isInteger(dayEnd)) throw new Error('invalid dayEnd')
+    if (rawStatus !== null && !V1_STATUS_VALUES.has(rawStatus)) throw new Error('invalid status')
+  }
+
+  return { limit, offset, dayStart, dayEnd, status: rawStatus }
+}
+
+export default OllamaMonitor

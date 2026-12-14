@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Ollama Monitor",
+    "description": "Monitor Ollama status, loaded models, and active connections in the right sidebar.",
+    "detail": "docs/DETAIL.md"
+  }
+}

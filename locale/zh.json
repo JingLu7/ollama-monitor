@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Ollama 监控",
+    "description": "在右侧边栏监控 Ollama 状态、已加载模型和活跃连接。",
+    "detail": "docs/DETAIL.md"
+  }
+}

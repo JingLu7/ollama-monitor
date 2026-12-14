@@ -1,0 +1,6 @@
+- insert:
+    - id: ollama-monitor
+      name: '@local/dsh-ollama-monitor'
+      config:
+        retentionDays: 7
+        staleAfterMinutes: 30
