@@ -14,7 +14,7 @@ import { Service } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
 import {
   openDatabase, upsertTask, insertRawLine, queryTasks, countTasks, getTask, getRawLines,
-  deleteOldTasks, computeStats, migrateFromBak,
+  deleteOldTasks, listExpiredTaskIds, computeStats, migrateFromBak,
 } from './store.js'
 import { parseLine } from './parser.js'
 
@@ -61,6 +61,13 @@ export class OllamaMonitor extends Service {
 
     /** In-memory task state mirror: taskId -> task record (for live view). */
     this.tasks = new Map()
+    /**
+     * P0-4 A-1 待匹配集合：GIN/prompt-mem 匹配只扫此 Set（taskId -> true）。
+     * task-start 时加入；release 完成时移除（该任务不再被 GIN/prompt-mem
+     * 匹配到）；cleanupTimer 删 DB 行时同步清理。不给任务对象加 matched
+     * 语义位，改动面最小（执行书 §二 A-1 定稿、§七留痕 5）。
+     */
+    this.unmatched = new Set()
     /** Current busy state. */
     this.busy = false
     /** Local IPs for source classification. */
@@ -71,6 +78,12 @@ export class OllamaMonitor extends Service {
     this.journalBuffer = ''
     /** Current task receiving sampler-params lines (no taskId on those lines). */
     this.currentTaskId = null
+    /**
+     * P0-4 A-2：本行原始日志的归属覆盖。GIN/prompt-mem 匹配成功时置为匹配
+     * 到的 taskId（processLine 末尾统一消费并复位）；其余行为 null（按
+     * currentTaskId 落）。匹配不到时保持 null → 无主行诚实丢弃，不落错任务。
+     */
+    this.rawLineTaskId = null
     /** Disposed flag. */
     this.disposed = false
 
@@ -97,7 +110,18 @@ export class OllamaMonitor extends Service {
     // Periodic cleanup of old tasks.
     this.cleanupTimer = setInterval(() => {
       if (this.disposed) return
-      try { deleteOldTasks(this.db, Date.now() - this.retentionMs) } catch { /* ignore */ }
+      try {
+        // P0-4 A-4（B2 顺手修，执行书 §二 A-4）：删 DB 行的同时把被清理任务
+        // 从内存 tasks Map 与 unmatched 集合移除——此前 tasks 只进不出，
+        // getMostRecentActiveTask 每次 O(n) 全量扫，长期运行劣化。
+        const cutoff = Date.now() - this.retentionMs
+        const expiredIds = listExpiredTaskIds(this.db, cutoff)
+        deleteOldTasks(this.db, cutoff)
+        for (const id of expiredIds) {
+          this.tasks.delete(id)
+          this.unmatched.delete(id)
+        }
+      } catch { /* ignore */ }
     }, 60 * 60 * 1000)
     this.ctx.effect(() => () => { clearInterval(this.cleanupTimer) }, 'ollama-monitor.cleanup-timer')
 
@@ -139,6 +163,11 @@ export class OllamaMonitor extends Service {
       const rows = queryTasks(this.db, { limit: 200 })
       for (const row of rows) {
         this.tasks.set(row.task_id, this.rowToTask(row))
+      }
+      // P0-4 A-1：加载路径同步重建待匹配集合——running 的任务才可被
+      // GIN/prompt-mem 匹配（completed/stale 已终态，不再接收归属）。
+      for (const [taskId, t] of this.tasks) {
+        if (t.status === 'running') this.unmatched.add(taskId)
       }
       // Determine busy state from running tasks.
       this.busy = [...this.tasks.values()].some(t => t.status === 'running')
@@ -245,7 +274,11 @@ export class OllamaMonitor extends Service {
 
     switch (event.kind) {
       case 'task-start':
-        if (task) { task.startTs = event.ts; task.status = 'running'; task.slotId = event.data.slotId ?? null; this.busy = true }
+        if (task) {
+          task.startTs = event.ts; task.status = 'running'; task.slotId = event.data.slotId ?? null; this.busy = true
+          // P0-4 A-1：新任务进入待匹配集合（GIN/prompt-mem 匹配只扫此集合）。
+          this.unmatched.add(task.taskId)
+        }
         break
       case 'new-prompt':
         if (task) {
@@ -334,6 +367,16 @@ export class OllamaMonitor extends Service {
             task.truncated = event.data.truncated
             task.releaseNTokens = event.data.nTokens
             task.status = 'completed'
+            // P0-4 A-1（讨论书 §七.2 ① / 执行书 §二 A-1）：release 完成后清
+            // currentTaskId——防 release 后到达的无主行（sampler 参数行等）
+            // 落错到它名下（B1 止血）。
+            // 注意：任务【不】在此移出待匹配集合——真实 journal 里 GIN 行在
+            // release 之后到达（99.3% 同秒、release 先 GIN 后），若 release 即
+            // 移出，单任务回归的 GIN 行将匹配不到任务、http 字段不再挂上，
+            // 击穿需求方向验收口径 1「单任务回归不变」与执行书 AT-6。并发错配
+            // 的防护（「最近 release 且未挂过」）属精确化批 B-1（执行书 §三），
+            // 止血批不碰匹配规则本身（执行书 §二 A-6）。详见执行日志决定 3。
+            if (this.currentTaskId === task.taskId) this.currentTaskId = null
             // Determine cache hit from cached tokens vs prompt tokens.
             if (task.cacheHit === null && task.cachedTokens !== null && task.promptTokens !== null && task.promptTokens > 0) {
               const ratio = task.cachedTokens / task.promptTokens
@@ -349,19 +392,30 @@ export class OllamaMonitor extends Service {
         this.busy = false
         break
       case 'gin': {
-        const target = this.getMostRecentActiveTask(event.ts)
-        if (target !== null) {
-          target.httpStatus = event.data.status
-          target.httpSeconds = event.data.seconds
-          target.httpIp = event.data.ip
-          target.httpMethod = event.data.method
-          target.httpPath = event.data.path
-          target.httpLocal = this.localIps.includes(event.data.ip)
-          this.persistTask(target)
+        // P0-4 A-3-2：只有推理请求（inference=true）参与任务匹配；
+        // GET/HEAD/非推理 POST 只落原始日志（processLine 末尾按 currentTaskId）。
+        // 止血批有意保留现有 getMostRecentActiveTask 匹配（执行书 §二 A-6：
+        // 只堵「落错任务 + GET 污染 + 时长吞零」，30s 窗规则替换在精确化批）。
+        if (event.data.inference === true) {
+          const target = this.getMostRecentActiveTask(event.ts)
+          if (target !== null) {
+            target.httpStatus = event.data.status
+            target.httpSeconds = event.data.seconds
+            target.httpIp = event.data.ip
+            target.httpMethod = event.data.method
+            target.httpPath = event.data.path
+            target.httpLocal = this.localIps.includes(event.data.ip)
+            this.persistTask(target)
+            // P0-4 A-2：匹配成功的原始行按匹配结果落 task_raw（不再按
+            // currentTaskId）——详情页回放完整，且并发下不串（执行书 §二 A-2）。
+            this.rawLineTaskId = target.taskId
+          }
         }
         break
       }
       case 'prompt-mem': {
+        // P0-4 A-2：prompt-mem 行同样按匹配结果落原始行（止血批仍走
+        // getMostRecentActiveTask；tokens 对齐在精确化批 B-2）。
         const target = this.getMostRecentActiveTask(event.ts)
         if (target !== null) {
           if (target.memoryMiB === null || event.data.mib > target.memoryMiB) {
@@ -369,6 +423,7 @@ export class OllamaMonitor extends Service {
             target.memoryCheckpoints = event.data.checkpoints
             this.persistTask(target)
           }
+          this.rawLineTaskId = target.taskId
         }
         break
       }
@@ -376,10 +431,14 @@ export class OllamaMonitor extends Service {
 
     // Persist to SQLite (fire-and-forget; errors logged).
     if (task !== null) this.persistTask(task)
-    // Store raw line for the current task.
-    if (this.currentTaskId !== null) {
-      try { insertRawLine(this.db, this.currentTaskId, event.ts, line) } catch { /* ignore */ }
+    // P0-4 A-2：原始行归属 = 匹配结果 ?? currentTaskId；匹配不到则不落
+    // 原始行（无主行诚实丢弃，比落错好，执行书 §二 A-2）。非 GIN/prompt-mem
+    // 行（sampler 参数行等）仍按 currentTaskId 落。
+    const rawTaskId = this.rawLineTaskId !== null ? this.rawLineTaskId : this.currentTaskId
+    if (rawTaskId !== null) {
+      try { insertRawLine(this.db, rawTaskId, event.ts, line) } catch { /* ignore */ }
     }
+    this.rawLineTaskId = null
   }
 
   /** Get or create a task record. */
@@ -417,11 +476,16 @@ export class OllamaMonitor extends Service {
    *  NUM_PARALLEL=1（单 slot 串行）前提；本机已实证 override.conf
    *  OLLAMA_NUM_PARALLEL=1（讨论书 §二）。并发调大后必须改用精确关联
    *  （P0-4 精确化批：30s 窗「最近 release 且未挂过」+ end_ts 匹配），
-   *  否则归属不可靠——密集任务下「最近开始」会指到下一个任务。 */
+   *  否则归属不可靠——密集任务下「最近开始」会指到下一个任务。
+   *
+   *  P0-4 A-1：匹配只扫待匹配集合 this.unmatched（task-start 加入、release
+   *  完成移除、cleanup 同步清理），不再全量遍历 this.tasks。 */
   getMostRecentActiveTask(ts) {
     const windowMs = 120_000 // 2 minutes
     let mostRecent = null
-    for (const task of this.tasks.values()) {
+    for (const taskId of this.unmatched) {
+      const task = this.tasks.get(taskId)
+      if (task === undefined) { this.unmatched.delete(taskId); continue }
       if (ts !== undefined && task.startTs < ts - windowMs) continue
       if (mostRecent === null || task.startTs > mostRecent.startTs) mostRecent = task
     }

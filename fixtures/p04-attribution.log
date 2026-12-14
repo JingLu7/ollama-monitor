@@ -1,0 +1,36 @@
+# P0-4 止血批验收 fixture（执行书 §四，构造分支：本机无并发场景，12-11 全天
+# release 100% slot 0，直接构造；行形态取真实 journal，时间用占位基准）。
+# 三个用例共用本文件的行文本；时序断言在 test/attribution.test.ts 内程序化
+# 喂行表达（静态文件无法表达喂行顺序，见执行日志决定 5）。
+#
+# 用例 (a) 两任务 release + GIN 交错：A、B 各自 task-start→release，GIN 行
+#   交错到达（A 的 GIN 在 B release 后到）→ 两任务 http_* 各归各、不串。
+12月 14 00:00:00 host ollama[4086349]: slot launch_slot_: id  0 | task 900001 | processing task, is_child = 0
+12月 14 00:00:05 host ollama[4086349]: slot      release: id  0 | task 900001 | stop processing: n_tokens = 1200, truncated = 0
+12月 14 00:00:06 host ollama[4086349]: slot launch_slot_: id  0 | task 900002 | processing task, is_child = 0
+12月 14 00:00:09 host ollama[4086349]: slot      release: id  0 | task 900002 | stop processing: n_tokens = 3400, truncated = 0
+12月 14 00:00:09 host ollama[4086349]: [GIN] 2026/12/14 - 00:00:09 | 200 |    4.48s |  192.168.10.239 | POST     "/v1/chat/completions"
+12月 14 00:00:10 host ollama[4086349]: [GIN] 2026/12/14 - 00:00:10 | 200 |   12.30s |  127.0.0.1 | POST     "/api/chat"
+#
+# 用例 (b) release 与 GET 行交错：release 后 30s 内插 GET /api/tags（每 30s
+#   一条的真实节奏）→ GET 不污染 http_* 字段（http_method 仍是 POST、
+#   seconds 是推理值）。
+12月 14 00:00:00 host ollama[4086349]: slot launch_slot_: id  0 | task 900003 | processing task, is_child = 0
+12月 14 00:00:05 host ollama[4086349]: slot      release: id  0 | task 900003 | stop processing: n_tokens = 800, truncated = 0
+12月 14 00:00:05 host ollama[4086349]: [GIN] 2026/12/14 - 00:00:05 | 200 |    3.20s |  192.168.10.239 | POST     "/v1/chat/completions"
+12月 14 00:00:06 host ollama[4086349]: [GIN] 2026/12/14 - 00:00:06 | 200 |   15.96ms |  192.168.10.239 | GET      "/api/tags"
+12月 14 00:00:35 host ollama[4086349]: [GIN] 2026/12/14 - 00:00:35 | 200 |   12.03ms |  192.168.10.239 | GET      "/api/tags"
+#
+# 用例 (c) 分钟级时长 GIN 行：`1m20s` → http_seconds=80 而非 0（固化分钟
+#   时长修复，执行书 §七.3 / 深度研究书 §3）。
+12月 14 00:00:00 host ollama[4086349]: slot launch_slot_: id  0 | task 900004 | processing task, is_child = 0
+12月 14 00:01:20 host ollama[4086349]: slot      release: id  0 | task 900004 | stop processing: n_tokens = 219571, truncated = 0
+12月 14 00:01:20 host ollama[4086349]: [GIN] 2026/12/14 - 00:01:20 | 200 |    1m20s |  192.168.10.239 | POST     "/v1/chat/completions"
+#
+# 单任务回归补两条（讨论书 §七.3）：① 原始日志归属不变（GIN/prompt-mem 行
+#   仍落该任务）；② 长请求耗时从 0 修正为真实值属预期变化。
+12月 14 00:00:00 host ollama[4086349]: slot launch_slot_: id  0 | task 900005 | processing task, is_child = 0
+12月 14 00:00:02 host ollama[4086349]: slot   operator(): id  0 | task 900005 | new prompt, n_ctx_slot = 524288, n_keep = 4, task.n_tokens = 5522
+12月 14 00:00:03 host ollama[4086349]: srv        update:    - prompt 0x3e1fea90:    2801 tokens, checkpoints:  3,   320.890 MiB
+12月 14 00:01:21 host ollama[4086349]: slot      release: id  0 | task 900005 | stop processing: n_tokens = 5594, truncated = 0
+12月 14 00:01:21 host ollama[4086349]: [GIN] 2026/12/14 - 00:01:21 | 200 |    1m20s |  192.168.10.239 | POST     "/v1/chat/completions"

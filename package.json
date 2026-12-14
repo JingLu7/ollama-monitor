@@ -12,7 +12,7 @@
     "./icon": "./icon.svg"
   },
   "scripts": {
-    "test": "vitest run && node --test test/state-machine.test.js test/routes.test.js",
+    "test": "vitest run && node --test test/state-machine.test.js test/routes.test.js test/attribution.test.js",
     "test:watch": "vitest",
     "typecheck": "tsc --noEmit"
   },

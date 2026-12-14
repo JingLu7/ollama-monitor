@@ -270,7 +270,7 @@ export function getRawLines(db, taskId) {
   return db.prepare('SELECT ts, line FROM task_raw WHERE task_id = ? ORDER BY ts ASC').all(taskId)
 }
 
-/** Delete tasks older than cutoff. */
+/** Delete tasks older than cutoff. Returns count of deleted tasks. */
 export function deleteOldTasks(db, cutoffTs) {
   const old = db.prepare('SELECT task_id FROM tasks WHERE end_ts IS NOT NULL AND end_ts < ?').all(cutoffTs)
   if (old.length === 0) return 0
@@ -279,6 +279,16 @@ export function deleteOldTasks(db, cutoffTs) {
   db.prepare(`DELETE FROM task_raw WHERE task_id IN (${placeholders})`).run(...ids)
   db.prepare(`DELETE FROM tasks WHERE task_id IN (${placeholders})`).run(...ids)
   return ids.length
+}
+
+/**
+ * P0-4 A-4：列出将被保留期清理的任务 id（end_ts 非空且早于 cutoff）。
+ * cleanupTimer 先调本函数拿 ids，再 deleteOldTasks 删 DB 行，最后按 ids
+ * 同步清理内存 tasks Map 与 unmatched 集合（B2：内存 Map 只进不出的无界增长）。
+ */
+export function listExpiredTaskIds(db, cutoffTs) {
+  const rows = db.prepare('SELECT task_id FROM tasks WHERE end_ts IS NOT NULL AND end_ts < ?').all(cutoffTs)
+  return rows.map(r => r.task_id)
 }
 
 /** Compute daily stats from the tasks table. */
