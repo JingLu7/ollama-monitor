@@ -1,0 +1,5 @@
+weird line ollama[1]: slot launch_slot_: id  0 | task 999 | processing task, is_child = 0
+12月 14 00:05:33 host ollama[4086349]: slot init_sampler: id  0 | task 810509 | init sampler, took . ms, tokens: text = 5522, total = 5522
+12月 14 00:05:32 host ollama[4086349]:         repeat_last_n = 64, repeat_penalty = 1.000, frequency_penalty = 0.000, presence_penalty = 0.000
+12月 14 00:05:32 host ollama[4086349]: srv        update:    - prompt 0x494C6300:  219571 tokens, checkpoints: 31,  7389.695 MiB
+12月 14 00:05:33 host ollama[4086349]: slot print_timing: id  0 | task 810509 | prompt eval time =     525.71 ms /  1260 tokens (    0.42 ms per token,  2396.75 tokens per second)

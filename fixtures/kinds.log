@@ -1,0 +1,27 @@
+12月 14 00:05:32 host ollama[4086349]: slot launch_slot_: id  0 | task 810509 | processing task, is_child = 0
+12月 14 00:05:32 host ollama[4086349]: slot   operator(): id  0 | task 810509 | new prompt, n_ctx_slot = 524288, n_keep = 4, task.n_tokens = 5522
+12月 14 00:05:32 host ollama[4086349]: slot   operator(): id  0 | task 810509 | restored context checkpoint (pos_min = 2885, pos_max = 2885, n_tokens = 2886, n_past = 2886, size = 63.094 MiB)
+12月 14 01:13:33 host ollama[4086349]: slot   operator(): id  0 | task 819140 | forcing full prompt re-processing due to lack of cache data (likely due to SWA or hybrid/recurrent memory, see https://github.com/ggml-org/llama.cpp/pull/13194#issuecomment-2868343055)
+12月 14 00:05:32 host ollama[4086349]: slot   operator(): id  0 | task 810509 | cached n_tokens = 2886, memory_seq_rm [2886, end)
+12月 14 00:05:33 host ollama[4086349]: slot init_sampler: id  0 | task 810509 | init sampler, took 4.99 ms, tokens: text = 5522, total = 5522
+12月 14 00:05:32 host ollama[4086349]: slot launch_slot_: id  0 | task 106882 | sampler chain: logits -> ?penalties -> ?dry -> ?top-n-sigma -> top-k -> ?typical -> top-p -> ?min-p -> ?xtc -> temp-ext -> dist
+12月 14 00:05:33 host ollama[4086349]: slot create_check: id  0 | task 810509 | created context checkpoint 3 of 32 (pos_min = 5009, pos_max = 5009, n_tokens = 5010, size = 63.094 MiB)
+12月 14 08:41:25 host ollama[4086349]: slot create_check: id  0 | task 851792 | erasing context checkpoint too close to an earlier one (pos_min = 78788, pos_max = 78788, n_tokens = 78789, size = 63.094 MiB)
+12月 14 00:05:32 host ollama[4086349]: slot   operator(): id  0 | task 810509 | erased invalidated context checkpoint (pos_min = 5187, pos_max = 5187, n_tokens = 5188, n_swa = 0, pos_next = 2886, size = 63.094 MiB)
+12月 14 00:05:33 host ollama[4086349]: slot print_timing: id  0 | task 810509 | prompt eval time =     822.81 ms /  2636 tokens (    0.31 ms per token,  3203.66 tokens per second)
+12月 14 00:05:33 host ollama[4086349]: slot print_timing: id  0 | task 810509 |        eval time =     597.00 ms /    73 tokens (    8.29 ms per token,   120.60 tokens per second)
+12月 14 00:05:33 host ollama[4086349]: slot print_timing: id  0 | task 810509 |       total time =    1419.81 ms /  2709 tokens
+12月 14 00:15:55 host ollama[4086349]: slot print_timing: id  0 | task 812689 | n_gen =    377, tg = 125.26 t/s, tg_3s = 125.59 t/s
+12月 14 00:05:33 host ollama[4086349]: slot print_timing: id  0 | task 810509 |    graphs reused =     794360
+12月 14 00:05:33 host ollama[4086349]: slot print_timing: id  0 | task 810509 |   graph reallocs =          0    /     0        (same size) / (changed size)
+12月 14 00:05:33 host ollama[4086349]: slot      release: id  0 | task 810509 | stop processing: n_tokens = 5594, truncated = 0
+12月 14 00:05:33 host ollama[4086349]: srv  update_slots: all slots are idle
+12月 14 00:05:32 host ollama[4086349]: srv        update:    - prompt 0x3e1fea90:    2801 tokens, checkpoints:  3,   320.890 MiB
+12月 14 00:05:33 host ollama[4086349]: [GIN] 2026/12/14 - 00:05:33 | 200 |    1.61s |  192.0.2.100 | POST     "/v1/chat/completions"
+12月 14 09:15:23 host ollama[4086349]: [GIN] 2026/12/14 - 09:15:23 | 200 |    1m20s |  192.0.2.100 | POST     "/v1/chat/completions"
+12月 14 09:14:32 host ollama[4086349]: [GIN] 2026/12/14 - 09:14:32 | 200 |     1m0s |  192.0.2.100 | POST     "/v1/chat/completions"
+12月 14 00:05:33 host ollama[4086349]: [GIN] 2026/12/14 - 00:05:33 | 200 |     1m10s |  192.0.2.100 | POST     "/v1/chat/completions"
+12月 14 00:05:33 host ollama[4086349]: [GIN] 2026/12/14 - 00:05:33 | 200 |    1h2m3s |  192.0.2.100 | POST     "/v1/chat/completions"
+12月 14 00:05:33 host ollama[4086349]: [GIN] 2026/12/14 - 00:05:33 | 200 |       2m |  192.0.2.100 | POST     "/v1/chat/completions"
+12月 14 09:17:17 host ollama[4086349]: [GIN] 2026/12/14 - 09:17:17 | 200 |  15.96ms |       192.0.2.100 | GET      "/api/tags"
+12月 14 00:05:32 host ollama[4086349]:         repeat_last_n = 64, repeat_penalty = 1.000, frequency_penalty = 0.000, presence_penalty = 0.000
