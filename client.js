@@ -50,6 +50,47 @@ window.__ModuleLoader__.load({
       return d.getTime();
     }
 
+    // ===== P0-1（02-task 执行书 §2.3）：journal 断档警示 =====
+    // 文案红线：只写"监控断档"，不写"ollama 中断"——监控无权断言 ollama 状态
+    // （纯只读定位）。ollama 长期空闲时警示条持续悬挂是正确行为（《01-说明书》）。
+    const GAP_WARN_MS = 300000;   // 断档 >5min 黄色警示线（与 host 侧同值）
+    const GAP_LOST_MS = 3600000;  // 断档 >1h：历史无法补回（与 host 侧同值）
+
+    /**
+     * 警示条数据；无警示返回 null。分支按执行书 §2.3 表格顺序：
+     *  ① gapMs > 1h → 黄 + "超过 1 小时的历史无法补回"追加文案；
+     *  ② gapMs > 5min → 黄；③ down 且 retryCount ≥5 → 红；④ parseFailCount >0
+     *  且 following/degraded → 黄（日志格式异常）。
+     * gapMs 进行中（未恢复）由 host 快照按 now-gapStartTs 结算；区间展示：
+     * 恢复中"起–现在"，已结算"起–止"。消失条件：following 且无断档 → null
+     * （2 个轮询周期 ≈4s 内，验收 3b）。
+     */
+    function journalWarning(journal) {
+      if (!journal) return null;
+      const { status, gapMs, retryCount, parseFailCount, gapStartTs, gapEndTs } = journal;
+      const gapMsNum = typeof gapMs === 'number' ? gapMs : null;
+      if (gapMsNum !== null && gapMsNum > GAP_WARN_MS) {
+        const live = status === 'reconnecting' || status === 'down';
+        const dur = fmtDuration(gapMsNum);
+        const range = gapStartTs !== null && gapStartTs !== undefined
+          ? (live && gapEndTs === null
+            ? `${fmtTime(gapStartTs)}–现在`
+            : (gapEndTs !== null && gapEndTs !== undefined
+              ? `${fmtTime(gapStartTs)}–${fmtTime(gapEndTs)}`
+              : fmtTime(gapStartTs)))
+          : '';
+        const suffix = gapMsNum > GAP_LOST_MS ? '；超过 1 小时的历史无法补回' : '';
+        return { color: 'warn', text: `监控断档 ${dur}${range ? `（${range}）` : ''}，期间任务数据可能不完整${suffix}` };
+      }
+      if (status === 'down' && retryCount >= 5) {
+        return { color: 'error', text: `journal 连接反复失败（${retryCount} 次），监控可能长期中断` };
+      }
+      if (parseFailCount > 0 && (status === 'following' || status === 'degraded')) {
+        return { color: 'warn', text: `日志格式异常：连续 ${parseFailCount} 行无法解析，监控断档判定可能不准` };
+      }
+      return null;
+    }
+
     /** Convert a camelCase API task object to snake_case for rendering.
      *  Handles runs of capitals correctly (memoryMiB -> memory_mib, not memory_mi_b). */
     function toSnake(task) {
@@ -315,6 +356,9 @@ window.__ModuleLoader__.load({
       const [selectedTaskId, setSelectedTaskId] = React.useState(null);
       const [filter, setFilter] = React.useState('all'); // 'all' | 'today' | 'week'
       const [customRange, setCustomRange] = React.useState({ start: '', end: '' });
+      // P0-1（02-task §2.3 步骤 1）：journal 状态快照（/tasks 与 /stats 响应都带，
+      // 取任一即可；这里从列表响应读）。null = 未收到/旧版 host，不渲染警示条。
+      const [journal, setJournal] = React.useState(null);
       // P1-2（08-task A-3）：列表区 ref，供筛选切换回顶。声明在函数体顶部、与
       // useState 并列（讨论书 §四.1）；client.js:4 已 require('react')，useRef 不缺引入。
       const listRef = React.useRef(null);
@@ -340,7 +384,7 @@ window.__ModuleLoader__.load({
           }
           fetch(`${API_LIST}?${params}`, { cache: 'no-store' })
             .then(r => r.ok ? r.json() : null)
-            .then(d => { if (alive && d) { setTasks((d.tasks ?? []).map(toSnake)); setBusy(d.busy); } })
+            .then(d => { if (alive && d) { setTasks((d.tasks ?? []).map(toSnake)); setBusy(d.busy); setJournal(d.journal ?? null); } })
             .catch(() => {});
           fetch(API_STATS, { cache: 'no-store' })
             .then(r => r.ok ? r.json() : null)
@@ -445,6 +489,24 @@ window.__ModuleLoader__.load({
               }),
             ) : null,
           ),
+
+          // P0-1（02-task §2.3 步骤 2）：journal 断档警示条，header 下方、筛选栏下方
+          // 条件渲染（filter bar 上方语义 = 头部区内、统计卡上方）。四分支见
+          // journalWarning()；文案红线：只写"监控断档"不写"ollama 中断"。
+          // 消失条件：status==='following' 且无断档 → warning 为 null 自动消失
+          // （2 个轮询周期 ≈4s 内，验收 3b）。只加警示条，不改卡片/详情渲染。
+          (() => {
+            const w = journalWarning(journal);
+            if (w === null) return null;
+            const fg = w.color === 'error'
+              ? 'var(--dsw-alias-state-error-primary)'
+              : 'var(--dsw-alias-state-warn-primary)';
+            return h('div', { style: {
+              marginBottom: 16, padding: '8px 12px', borderRadius: 6,
+              border: `1px solid ${fg}`, fontSize: 12, color: fg,
+              display: 'flex', alignItems: 'center', gap: 8,
+            } }, w.text);
+          })(),
 
           // Today stats
           stats ? h('div', { style: { ...S.card, cursor: 'default', marginBottom: 16 } },
