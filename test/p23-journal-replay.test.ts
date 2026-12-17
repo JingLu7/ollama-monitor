@@ -9,11 +9,12 @@ import { parseLine } from '../src/parser.ts'
 import { CacheSaveTracker } from '../src/cache-save.ts'
 import { openDatabase, insertMetric, queryMetrics, queryCachePoolPeaks, queryCacheSaveStats } from '../src/store.ts'
 
-// 与 p22-journal-replay 同款守卫：journalctl 不可用（CI/非本机）时跳过，不阻塞。
+// 守卫：journalctl 不可用、或 -u ollama 单元没有日志（CI runner 上命令存在但单元为空）
+// 时跳过，不阻塞。只有真能取到 ollama 日志行才算可用。
 function journalAvailable(): boolean {
   try {
-    execSync('journalctl -u ollama -n 1 --no-pager', { stdio: 'pipe' })
-    return true
+    const out = execSync('journalctl -u ollama -n 5 --no-pager', { stdio: 'pipe' }).toString('utf8')
+    return out.trim().length > 0
   } catch {
     return false
   }

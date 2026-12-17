@@ -15,8 +15,8 @@ import type { ModelLoadMetricValue, MemoryMetricValue } from '../src/types.ts'
 
 function journalAvailable(): boolean {
   try {
-    execSync('journalctl -u ollama -n 1 --no-pager', { stdio: 'pipe' })
-    return true
+    const out = execSync('journalctl -u ollama -n 5 --no-pager', { stdio: 'pipe' }).toString('utf8')
+    return out.trim().length > 0
   } catch {
     return false
   }
