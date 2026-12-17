@@ -1,0 +1,43 @@
+# 完整检查：delivery 交付流水线在合并前等待的工作流（ops/delivery.json 的 check 段指向它）。
+# 触发类型必须带 ready_for_review：delivery 会把草稿 PR 转正式来触发检查，
+# 只接受转正式之后新跑的检查（见 agent-autoloop plugins/delivery/delivery.ts fullCheck）。
+name: check
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: check-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Typecheck
+        run: pnpm run typecheck
+
+      - name: Build
+        run: pnpm run build
+
+      - name: Test
+        run: pnpm test
