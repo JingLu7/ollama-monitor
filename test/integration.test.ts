@@ -149,7 +149,7 @@ describe('IT-5 P1-6 清理分表编排', () => {
     const taskCutoff = Date.now() - s.taskRetentionMs
     const expiredIds = listExpiredTaskIds(s.db, taskCutoff)
     deleteOldTasks(s.db, taskCutoff)
-    for (const id of expiredIds) { s.tasks.delete(id); s.unmatched.delete(id) }
+    for (const id of expiredIds) { s.tasks.delete(id); s.unmatched.delete(id); s.httpCandidates.delete(id) }
     // 断言：completed 任务 1 被删；running 任务 2 在；任务 2 的 raw 不动。
     expect(queryTasks(s.db, {}).map(t => t.task_id)).toEqual([2])
     const raw1 = s.db.prepare('SELECT COUNT(*) AS n FROM task_raw WHERE task_id = 1').get() as { n: number }

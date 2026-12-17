@@ -65,10 +65,7 @@ describe('阶段 1：三类事件写入 anomalies', () => {
   it('验收 1：truncated / swa-reprocess / http-5xx 各一条，type 正确', () => {
     const { svc, root } = freshMonitor('three-types')
     try {
-      // http-5xx：GIN 500。注意 getMostRecentActiveTask 有 2 分钟匹配窗口
-      // （P0-4），8001 在 T0+1000 已 release（移出 unmatched），但 8002 的
-      // cache-miss 不建任务（无 task-start）→ unmatched 里没有活跃任务 →
-      // 无归属 -1。为隔离窗口效应，GIN 行放在所有任务事件之前（unmatched 空）。
+      // http-5xx：GIN 500 先于所有任务事件到达（候选集空、无归属）。
       svc.processLine(hostLine(T0 - 5000, '[GIN] 2026-12-15 - 08:59:55 | 500 |    2m0s | 192.0.2.100 | POST     "/v1/chat/completions"'))
       // truncated：task-start → release truncated=1
       svc.processLine(hostLine(T0, 'slot launch_slot_: id  0 | task 8001 | processing task, is_child = 0'))
@@ -92,17 +89,29 @@ describe('阶段 1：三类事件写入 anomalies', () => {
     }
   })
 
-  it('http-5xx 有归属：活跃任务存在时挂该任务', () => {
+  it('http-5xx 有归属：release 后 30s 候选窗内到达时挂该任务', () => {
     const { svc, root } = freshMonitor('attributed-5xx')
     try {
       svc.processLine(hostLine(T0, 'slot launch_slot_: id  0 | task 8010 | processing task, is_child = 0'))
-      // GIN 500 在任务 running 期间到达 → getMostRecentActiveTask 匹配 8010
-      svc.processLine(hostLine(T0 + 500, '[GIN] 2026-12-15 - 09:00:05 | 502 |    1.5s | 192.0.2.101 | POST     "/v1/chat/completions"'))
+      svc.processLine(hostLine(T0 + 1000, 'slot      release: id  0 | task 8010 | stop processing: n_tokens = 500, truncated = 0'))
+      // GIN 500 在 release 后 1s 到达（候选集 30s 窗内，issue #12）→
+      // 状态机匹配 8010，异常写入与 HTTP 字段共用同一匹配结果。
+      svc.processLine(hostLine(T0 + 2000, '[GIN] 2026-12-15 - 09:00:05 | 502 |    1.5s | 192.0.2.101 | POST     "/v1/chat/completions"'))
       const rows = queryAnomalies(svc.db, { type: 'http-5xx' })
       expect(rows.length).toBe(1)
       expect(rows[0]!.task_id).toBe(8010)
       expect(rows[0]!.detail).not.toContain('未关联任务')
       expect(rows[0]!.detail).toContain('时长=1.5s')
+      // 匹配成功即消费：候选集清空，重复 GIN（journal 重放）不再二次归属
+      // 到任务——落一条无归属哨兵行（-1 与归属行 task_id 不同、并存两行）。
+      expect(svc.httpCandidates.size).toBe(0)
+      svc.processLine(hostLine(T0 + 2000, '[GIN] 2026-12-15 - 09:00:05 | 502 |    1.5s | 192.0.2.101 | POST     "/v1/chat/completions"'))
+      const rows2 = queryAnomalies(svc.db, { type: 'http-5xx' })
+      expect(rows2.length).toBe(2)
+      expect(rows2.some(r => r.task_id === 8010)).toBe(true)
+      const replay = rows2.find(r => r.task_id === ANOMALY_TASK_ID_UNATTRIBUTED)
+      expect(replay).toBeDefined()
+      expect(replay!.detail).toContain('未关联任务')
     } finally {
       try { svc.disposed = true } catch { /* ignore */ }
       try { root.fiber.dispose() } catch { /* ignore */ }
@@ -112,7 +121,7 @@ describe('阶段 1：三类事件写入 anomalies', () => {
   it('验收 5：同一段日志喂两遍 → 条数不变（幂等，含无归属 5xx 重放）', () => {
     const { svc, root } = freshMonitor('idempotent')
     try {
-      // 无归属 5xx 重放（验收 5 核心）：unmatched 保持空 → 两次都落 -1，
+      // 无归属 5xx 重放（验收 5 核心）：候选集保持空 → 两次都落 -1，
       // 同 (task_id=-1, type, ts) 唯一索引去重不双计。
       const ginLine = hostLine(T0 - 5000, '[GIN] 2026-12-15 - 08:59:55 | 500 |    2m0s | 192.0.2.100 | POST     "/v1/chat/completions"')
       svc.processLine(ginLine)
@@ -121,10 +130,10 @@ describe('阶段 1：三类事件写入 anomalies', () => {
       expect(unattr.length).toBe(1)
       expect(unattr[0]!.task_id).toBe(ANOMALY_TASK_ID_UNATTRIBUTED)
       expect(unattr[0]!.detail).toContain('未关联任务')
-      // 混合日志重放：truncated/swa 幂等。注意 GIN 500 不在此段——P0-4 匹配
-      // 窗口（2 分钟）内 release 后任务仍留 unmatched（07-task 忠实迁移的既有
-      // 行为），重放时 GIN 会第二遍才匹配到任务、产生第二行（task_id 不同、
-      // 唯一索引不去重）。这是匹配语义非幂等 bug，无归属重放已单独覆盖。
+      // 混合日志重放：truncated/swa 幂等。本段不含 GIN 行（GIN 500 单独
+      // 覆盖重放）——release/task-start/cache-miss 三类行重放各落同键，
+      // 唯一索引去重条数不变（issue #12 后 GIN 归属走 release 候选集、
+      // 匹配即消费，不再有"重放第二遍才匹配到任务"的非幂等行为）。
       const lines = [
         hostLine(T0, 'slot launch_slot_: id  0 | task 8020 | processing task, is_child = 0'),
         hostLine(T0 + 100, 'slot      release: id  0 | task 8020 | stop processing: n_tokens = 300, truncated = 1'),
