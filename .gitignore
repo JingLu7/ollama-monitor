@@ -5,3 +5,10 @@ node_modules/
 .atomcode/
 .tmp/
 .pnpm-store/
+lib/
+
+# --- 流水线运行时产物(文件保留在磁盘,不进 git)---
+docs/suggestion/**/执行完成
+docs/suggestion/**/.pipeline-reissue
+docs/suggestion/**/验收截图/
+*.bak-*
