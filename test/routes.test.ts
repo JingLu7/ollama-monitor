@@ -1,0 +1,420 @@
+// 路由单测（vitest，07-task A-5）：P0-6 API 版本化 v1（RT-1~RT-8）。
+// 用例表见 docs/suggestion/05-task/执行书.md §三 A-5。
+// 载体：node:sqlite 临时文件库（《05-测试书》测试数据卫生，不碰生产库与真实
+// journal）+ node:http 临时 server 挂真实 handleRoute 同款分发
+// （index.js dispatchRoute 纯分发函数，deps 注入内存库）。
+// 冻结数据集在测试文件内构造（执行书 §八红线自查）。
+import { describe, it, expect, beforeAll, afterAll } from 'vitest'
+import { createServer } from 'node:http'
+import type { Server } from 'node:http'
+import { once } from 'node:events'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { Context } from '@deepseek-ai/cordis'
+import { OllamaMonitor, dispatchRoute } from '../src/host/service.ts'
+import { upsertTask, queryTasks } from '../src/store.ts'
+
+const PREFIX = '/api/ollama-monitor'
+
+// ---- 载体：临时文件库 + 真实 OllamaMonitor 实例的 handleRoute ----
+
+let dir = ''
+let root: Context | null = null
+let svc: OllamaMonitor | null = null
+let homeBackup: string | undefined
+
+beforeAll(() => {
+  dir = mkdtempSync(join(tmpdir(), 'om-rt-'))
+  // 隔离：migrateFromBak 从 $HOME/.dsh/storages/... 读旧 .bak 会污染测试库。
+  homeBackup = process.env.HOME
+  process.env.HOME = join(dir, 'fake-home')
+})
+
+afterAll(() => {
+  if (svc) { try { svc.disposed = true } catch { /* ignore */ } }
+  if (root) { try { root.fiber.dispose() } catch { /* ignore */ } }
+  if (homeBackup !== undefined) process.env.HOME = homeBackup
+  if (dir) { try { rmSync(dir, { recursive: true, force: true }) } catch { /* ignore */ } }
+})
+
+function freshMonitor(dbName: string): OllamaMonitor {
+  if (svc) { try { svc.disposed = true } catch { /* ignore */ } }
+  if (root) { try { root.fiber.dispose() } catch { /* ignore */ } }
+  root = new Context()
+  const child = root.plugin(() => {})
+  child.ctx.reflect.provide('webServer', { register() {} })
+  svc = new OllamaMonitor(child.ctx, {
+    retentionDays: 7,
+    dbPath: join(dir, dbName),
+    staleAfterMinutes: 30,
+  })
+  svc.disposed = true // 不跑 journalctl / 定时器（《05-测试书》约束）
+  return svc
+}
+
+// 冻结数据集：3 个任务（start_ts = 真实过去 3~10 分钟，避免 startupReconcile
+// 置 stale——脏行时间用真实过去是 03-task 执行日志的构造修正惯例）。
+const NOW0 = Date.now()
+const T1 = NOW0 - 3 * 60 * 1000
+const T2 = NOW0 - 5 * 60 * 1000
+const T3 = NOW0 - 10 * 60 * 1000
+
+function seed(m: OllamaMonitor): void {
+  upsertTask(m.db, { taskId: 101, startTs: T1, endTs: null, status: 'running', createdTs: T1, lastEventTs: T1 })
+  upsertTask(m.db, { taskId: 102, startTs: T2, endTs: T2 + 60000, status: 'completed', createdTs: T2, lastEventTs: T2 + 60000 })
+  upsertTask(m.db, { taskId: 103, startTs: T3, endTs: T3 + 60000, status: 'completed', createdTs: T3, lastEventTs: T3 + 60000 })
+}
+
+// ---- HTTP 打点 ----
+
+let server: Server | null = null
+let baseUrl = ''
+
+beforeAll(async () => {
+  const m = freshMonitor('routes.sqlite')
+  seed(m)
+  server = createServer((req, res) => dispatchRoute(req, res, {
+    db: m.db, busy: m.busy, retentionMs: m.retentionMs,
+    rowToTask: (row) => m.rowToTask(row),
+  }))
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  const addr = server.address()
+  baseUrl = `http://127.0.0.1:${typeof addr === 'object' && addr !== null ? addr.port : 0}`
+})
+
+afterAll(() => {
+  if (server) server.close()
+})
+
+async function req(path: string) {
+  const res = await fetch(baseUrl + path)
+  const text = await res.text()
+  let body: unknown = null
+  try { body = text === '' ? null : JSON.parse(text) } catch { body = null }
+  return { status: res.status, headers: res.headers, body, text }
+}
+
+// ---- 结构比对（验收口径 1：逐字段一致，timestamp 允许不同）----
+
+// 预期内差异白名单（执行书 §五验收 1）：500 分支补 Cache-Control 头（A-3-3）、
+// 列表/详情新增 createdAt 字段（A-6）——两处都在调用方显式断言，不混进结构 diff。
+function shapeOf(x: unknown): unknown {
+  if (Array.isArray(x)) return x.map(shapeOf)
+  if (x !== null && typeof x === 'object') {
+    const o: Record<string, unknown> = {}
+    for (const k of Object.keys(x).sort()) o[k] = shapeOf((x as Record<string, unknown>)[k])
+    return o
+  }
+  return typeof x
+}
+
+function withoutKeys(x: unknown, keys: string[]): unknown {
+  if (Array.isArray(x)) return x.map(v => withoutKeys(v, keys))
+  if (x !== null && typeof x === 'object') {
+    const o: Record<string, unknown> = {}
+    for (const [k, v] of Object.entries(x)) if (!keys.includes(k)) o[k] = v
+    return o
+  }
+  return x
+}
+
+// 简易可写响应 mock（记录 writeHead/end，收集 body）。
+class WritableMock {
+  #onHead: () => void
+  #onEnd: (chunk?: string) => void
+  #finished: (() => void)[] = []
+  statusCode = 0
+  headers = new Headers()
+  constructor(onHead: () => void, onEnd: (chunk?: string) => void) { this.#onHead = onHead; this.#onEnd = onEnd }
+  writeHead(status: number, headers?: Record<string, string>) {
+    this.statusCode = status
+    if (headers) for (const [k, v] of Object.entries(headers)) this.headers.set(k, String(v))
+    this.#onHead()
+    return this
+  }
+  end(chunk?: string) {
+    this.#onEnd(chunk)
+    queueMicrotask(() => { for (const fn of this.#finished) fn() })
+  }
+  onFinish(fn: () => void) { this.#finished.push(fn) }
+}
+
+// ---- RT-1 旧路径回归 ----
+
+describe('RT-1 旧路径回归', () => {
+  it('/tasks /task/<id> /stats 结构逐字段一致，仅 timestamp 不同；500 补 Cache-Control 与 createdAt 为预期内差异', async () => {
+    const m = freshMonitor('rt1.sqlite')
+    seed(m)
+    const deps = { db: m.db, busy: m.busy, retentionMs: m.retentionMs, rowToTask: (row: unknown) => m.rowToTask(row as never) }
+    const call = (path: string) => new Promise<{ status: number; headers: Headers; text: string }>((resolve) => {
+      const chunks: string[] = []
+      const res = new WritableMock(() => { chunks.push('') }, (chunk) => { if (chunk !== undefined) chunks.push(chunk) })
+      dispatchRoute({ url: path } as never, res as never, deps as never)
+      res.onFinish(() => resolve({
+        status: res.statusCode,
+        headers: res.headers,
+        text: chunks.join(''),
+      }))
+    })
+
+    // 列表
+    const r1 = await call(PREFIX + '/tasks')
+    const r2 = await call(PREFIX + '/tasks')
+    expect(r1.status).toBe(200)
+    expect(r2.status).toBe(200)
+    const b1 = JSON.parse(r1.text) as { tasks: { taskId: number; createdAt: number }[]; busy: boolean; total?: number }
+    const b2 = JSON.parse(r2.text) as { tasks: { taskId: number }[]; busy: boolean }
+    // 除 timestamp 外结构逐字段一致（冻结数据集，两次请求间无写入）。
+    expect(shapeOf(withoutKeys(b1, ['timestamp']))).toEqual(shapeOf(withoutKeys(b2, ['timestamp'])))
+    // 内容一致（冻结数据集，两次请求间无写入）。
+    expect(b1.tasks).toEqual(b2.tasks)
+    expect(b1.tasks.map(t => t.taskId)).toEqual([101, 102, 103]) // start_ts DESC
+    // 旧路径列表无 total（拍板②：total 只在 v1）。
+    expect('total' in b1).toBe(false)
+    // createdAt 为预期内新增字段（A-6，新旧都补）。
+    expect(b1.tasks.every(t => 'createdAt' in t)).toBe(true)
+    expect(b1.tasks[0]!.createdAt).toBe(T1)
+    // busy 相同。
+    expect(b1.busy).toBe(b2.busy)
+    // 成功响应头带 no-store（现状保持）。
+    expect(r1.headers.get('cache-control')).toBe('no-store')
+
+    // 详情（单数）
+    const d1 = await call(PREFIX + '/task/102')
+    const d2 = await call(PREFIX + '/task/102')
+    expect(d1.status).toBe(200)
+    const db1 = JSON.parse(d1.text) as { task: { taskId: number; createdAt: number }; raw: unknown[] }
+    expect(db1.task.taskId).toBe(102)
+    expect(Array.isArray(db1.raw)).toBe(true)
+    expect('createdAt' in db1.task).toBe(true)
+    expect(shapeOf(db1)).toEqual(shapeOf(JSON.parse(d2.text)))
+
+    // stats：无增量（R11：不加 total 等新字段）。
+    const s1 = await call(PREFIX + '/stats')
+    expect(s1.status).toBe(200)
+    const sb1 = JSON.parse(s1.text) as Record<string, unknown>
+    expect('total' in sb1).toBe(false)
+    expect('today' in sb1 && 'days' in sb1 && 'busy' in sb1 && 'timestamp' in sb1).toBe(true)
+
+    // 500 补 Cache-Control：坏 SQL 触发（limit=NaN 抛 datatype mismatch）。
+    const e1 = await call(PREFIX + '/tasks?limit=abc')
+    expect(e1.status).toBe(500)
+    expect(e1.headers.get('cache-control')).toBe('no-store')
+    expect(JSON.parse(e1.text).error).toBeTruthy()
+
+    // 404 场景：旧路径空 body（与 v1 不同，RT-6 对照）。
+    const nf = await call(PREFIX + '/task/999')
+    expect(nf.status).toBe(404)
+    expect(nf.text).toBe('')
+  })
+})
+
+// ---- RT-2 v1 列表 total ----
+
+describe('RT-2 v1 列表 total', () => {
+  it('total = countTasks 同 WHERE 行数；空表 total=0 字段不丢', async () => {
+    const r = await req(PREFIX + '/v1/tasks')
+    expect(r.status).toBe(200)
+    const body = r.body as { total: number; tasks: { taskId: number }[] }
+    expect(body.total).toBe(3)
+    expect(body.tasks.length).toBe(3)
+    // 与旧路径任务集一致（同 WHERE）。
+    const old = await req(PREFIX + '/tasks')
+    expect(body.tasks.map(t => t.taskId).sort()).toEqual((old.body as { tasks: { taskId: number }[] }).tasks.map(t => t.taskId).sort())
+    // 过滤条件下 total 与当页一致。
+    const f = await req(PREFIX + '/v1/tasks?status=completed')
+    expect((f.body as { total: number }).total).toBe(2)
+    expect((f.body as { tasks: unknown[] }).tasks.length).toBe(2)
+    // 空表：total=0，字段在（窗口函数在此会静默丢字段，两段式任何情况返回一个数）。
+    const m = freshMonitor('rt2-empty.sqlite')
+    const deps = { db: m.db, busy: false, retentionMs: m.retentionMs, rowToTask: (row: unknown) => m.rowToTask(row as never) }
+    const emptyRes = await new Promise<{ status: number; text: string }>((resolve) => {
+      const chunks: string[] = []
+      const res = new WritableMock(() => { /* head */ }, (c) => { if (c !== undefined) chunks.push(c) })
+      dispatchRoute({ url: PREFIX + '/v1/tasks' } as never, res as never, deps as never)
+      res.onFinish(() => resolve({ status: res.statusCode, text: chunks.join('') }))
+    })
+    expect(emptyRes.status).toBe(200)
+    const eb = JSON.parse(emptyRes.text) as { total: number }
+    expect('total' in eb).toBe(true)
+    expect(eb.total).toBe(0)
+  })
+})
+
+// ---- RT-3 v1 详情复数 ----
+
+describe('RT-3 v1 详情', () => {
+  it('/v1/tasks/<id> 与 /v1/task/<id> 都返回 {task, raw}；不存在 id → 404 + {error}', async () => {
+    // 复数（《06》v1 形态）
+    const p1 = await req(PREFIX + '/v1/tasks/102')
+    expect(p1.status).toBe(200)
+    expect((p1.body as { task: { taskId: number } }).task.taskId).toBe(102)
+    expect(Array.isArray((p1.body as { raw: unknown[] }).raw)).toBe(true)
+    // 单数（与旧路径同形，归一到同一 handler）
+    const p2 = await req(PREFIX + '/v1/task/102')
+    expect(p2.status).toBe(200)
+    expect((p2.body as { task: { taskId: number } }).task.taskId).toBe(102)
+    expect((p1.body as { task: unknown }).task).toEqual((p2.body as { task: unknown }).task)
+    // 两条路径各自返回同一详情（防「顺手统一」破坏一边）。
+    expect((p1.body as { raw: unknown }).raw).toEqual((p2.body as { raw: unknown }).raw)
+    // 不存在 id → 404 + {error}（两条路径各自断言）。
+    const nf1 = await req(PREFIX + '/v1/tasks/999')
+    expect(nf1.status).toBe(404)
+    expect(nf1.body).toEqual({ error: 'task not found' })
+    const nf2 = await req(PREFIX + '/v1/task/999')
+    expect(nf2.status).toBe(404)
+    expect(nf2.body).toEqual({ error: 'task not found' })
+  })
+})
+
+// ---- RT-4 v1 参数校验 ----
+
+describe('RT-4 v1 参数校验', () => {
+  it('limit=abc/-5 → 400；limit=99999 → clamp 1000；dayStart=abc → 400；offset=-1/status=bogus → 400', async () => {
+    const bad = await req(PREFIX + '/v1/tasks?limit=abc')
+    expect(bad.status).toBe(400)
+    expect(bad.body).toEqual({ error: 'invalid limit' })
+    const neg = await req(PREFIX + '/v1/tasks?limit=-5')
+    expect(neg.status).toBe(400)
+    const zero = await req(PREFIX + '/v1/tasks?limit=0')
+    expect(zero.status).toBe(400)
+    // > 1000 → clamp 到 1000（《06》上限），正常返回。
+    const big = await req(PREFIX + '/v1/tasks?limit=99999')
+    expect(big.status).toBe(200)
+    expect((big.body as { tasks: unknown[] }).tasks.length).toBe(3)
+    expect((big.body as { total: number }).total).toBe(3)
+    const ds = await req(PREFIX + '/v1/tasks?dayStart=abc')
+    expect(ds.status).toBe(400)
+    expect(ds.body).toEqual({ error: 'invalid dayStart' })
+    const de = await req(PREFIX + '/v1/tasks?dayEnd=xyz')
+    expect(de.status).toBe(400)
+    const off = await req(PREFIX + '/v1/tasks?offset=-1')
+    expect(off.status).toBe(400)
+    expect(off.body).toEqual({ error: 'invalid offset' })
+    const st = await req(PREFIX + '/v1/tasks?status=bogus')
+    expect(st.status).toBe(400)
+    expect(st.body).toEqual({ error: 'invalid status' })
+    // 合法参数正常（completed 共 2 条，offset=0 全取）。
+    const ok = await req(PREFIX + '/v1/tasks?limit=2&offset=0&status=completed')
+    expect(ok.status).toBe(200)
+    expect((ok.body as { tasks: unknown[] }).tasks.length).toBe(2)
+    expect((ok.body as { total: number }).total).toBe(2)
+  })
+})
+
+// ---- RT-5 旧路径参数宽松 ----
+
+describe('RT-5 旧路径参数宽松', () => {
+  it('limit=abc 仍 500、limit=-5 仍全表，不因 v1 校验改变', async () => {
+    const r1 = await req(PREFIX + '/tasks?limit=abc')
+    expect(r1.status).toBe(500) // 现状基线：NaN 进 SQL 抛 datatype mismatch
+    const r2 = await req(PREFIX + '/tasks?limit=-5')
+    expect(r2.status).toBe(200) // 现状基线：负 LIMIT 静默返回全表
+    expect((r2.body as { tasks: unknown[] }).tasks.length).toBe(3)
+  })
+})
+
+// ---- RT-6 404 响应体 ----
+
+describe('RT-6 404 响应体', () => {
+  it('v1 带 {error} + Content-Type；旧路径空 body', async () => {
+    const v1 = await req(PREFIX + '/v1/tasks/999')
+    expect(v1.status).toBe(404)
+    expect(v1.headers.get('content-type')).toBe('application/json')
+    expect(v1.body).toEqual({ error: 'task not found' })
+    const old = await req(PREFIX + '/task/999')
+    expect(old.status).toBe(404)
+    expect(old.text).toBe('')
+    // 详情 id 非整数：v1 也 404 带 body。
+    const nan = await req(PREFIX + '/v1/tasks/abc')
+    expect(nan.status).toBe(404)
+    expect(nan.body).toEqual({ error: 'task not found' })
+  })
+})
+
+// ---- RT-7 stats 无增量 ----
+
+describe('RT-7 stats 无增量', () => {
+  it('/v1/stats 响应与旧 /stats 结构一致，无 total、无新字段', async () => {
+    const v1 = await req(PREFIX + '/v1/stats')
+    const old = await req(PREFIX + '/stats')
+    expect(v1.status).toBe(200)
+    expect(old.status).toBe(200)
+    // 除 timestamp 外结构一致。
+    const strip = (b: unknown) => shapeOf(withoutKeys(b, ['timestamp']))
+    expect(strip(v1.body)).toEqual(strip(old.body))
+    expect('total' in (v1.body as object)).toBe(false)
+  })
+})
+
+// ---- RT-8 归一分发 ----
+
+describe('RT-8 归一分发', () => {
+  it('/v1、/v1/、/v1/unknown → 404；/api/ollama-monitor/v1/tasks/123 复数详情正确命中', async () => {
+    const r1 = await req(PREFIX + '/v1')
+    expect(r1.status).toBe(404)
+    const r2 = await req(PREFIX + '/v1/')
+    expect(r2.status).toBe(404)
+    const r3 = await req(PREFIX + '/v1/unknown')
+    expect(r3.status).toBe(404)
+    // v1 404 也带 {error} body（走版本开关）。
+    expect(r1.body).toEqual({ error: 'task not found' })
+    // 复数详情命中（123 不存在 → 404 带 body，说明进了详情 handler 而非路径未识别的裸 404）。
+    const r4 = await req(PREFIX + '/v1/tasks/123')
+    expect(r4.status).toBe(404)
+    expect(r4.body).toEqual({ error: 'task not found' })
+    // 存在的复数详情 id 返回 200。
+    const r5 = await req(PREFIX + '/v1/tasks/101')
+    expect(r5.status).toBe(200)
+    expect((r5.body as { task: { taskId: number } }).task.taskId).toBe(101)
+  })
+})
+
+// ---- RT-PP mergeLiveProgress（09-task A-6，P1-3 prefill 进度合并）----
+// 验收：running 任务 /tasks 响应含 livePromptProgress/livePromptTokPerSec（内存
+// 合并值）；completed 任务两字段为 null（消失语义，验收 3）。
+// 载体：真实 OllamaMonitor 实例的 handleRoute（service 侧 mergeLiveProgress 在
+// rowToTask dep 里），内存 tasks Map 预置进度，库走临时文件。
+
+describe('RT-PP mergeLiveProgress', () => {
+  it('running 任务响应含内存进度；completed 任务两字段为 null', async () => {
+    const m = freshMonitor('rtpp.sqlite')
+    // 库行：101 running（T1）、102 completed（T2）。
+    upsertTask(m.db, { taskId: 101, startTs: T1, endTs: null, status: 'running', createdTs: T1, lastEventTs: T1 })
+    upsertTask(m.db, { taskId: 102, startTs: T2, endTs: T2 + 60000, status: 'completed', createdTs: T2, lastEventTs: T2 + 60000 })
+    // 内存镜像：把两行加载进内存，再给 running 任务置进度（模拟 prompt-progress 到达）。
+    for (const row of queryTasks(m.db, { limit: 10 })) m.tasks.set(row.task_id, m.rowToTask(row))
+    const mem101 = m.tasks.get(101)!
+    mem101.livePromptProgress = 0.42
+    mem101.livePromptTokPerSec = 5281.3
+
+    // 走真实 handleRoute（service 侧 mergeLiveProgress 包在 rowToTask dep）。
+    const call = (path: string) => new Promise<{ status: number; text: string }>((resolve) => {
+      const chunks: string[] = []
+      const res = new WritableMock(() => { /* head */ }, (c) => { if (c !== undefined) chunks.push(c) })
+      m.handleRoute({ url: path } as never, res as never)
+      res.onFinish(() => resolve({ status: res.statusCode, text: chunks.join('') }))
+    })
+
+    const list = await call(PREFIX + '/tasks')
+    expect(list.status).toBe(200)
+    const body = JSON.parse(list.text) as { tasks: { taskId: number; livePromptProgress: number | null; livePromptTokPerSec: number | null }[] }
+    const t101 = body.tasks.find(t => t.taskId === 101)!
+    const t102 = body.tasks.find(t => t.taskId === 102)!
+    // running：内存进度合并进响应。
+    expect(t101.livePromptProgress).toBe(0.42)
+    expect(t101.livePromptTokPerSec).toBe(5281.3)
+    // completed：不合并（消失语义），两字段为 null。
+    expect(t102.livePromptProgress).toBeNull()
+    expect(t102.livePromptTokPerSec).toBeNull()
+
+    // 详情同样合并（与列表口径一致）。
+    const detail = await call(PREFIX + '/task/101')
+    expect(detail.status).toBe(200)
+    const db101 = JSON.parse(detail.text) as { task: { livePromptProgress: number | null; livePromptTokPerSec: number | null } }
+    expect(db101.task.livePromptProgress).toBe(0.42)
+    expect(db101.task.livePromptTokPerSec).toBe(5281.3)
+  })
+})

@@ -1,0 +1,7 @@
+12月 16 19:37:33 host ollama[4086349]: slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.680 (> 0.100 thold), f_keep = 0.733
+12月 16 19:37:34 host ollama[4086349]: slot       select: id  0 | task -1 | selected slot by LRU, n_tokens = 1285, t_last = 3637896474664
+12月 16 19:37:35 host ollama[4086349]: slot       select: id  0 | task -1 | selected slot by LRU, t_last = 3138893820803
+12月 16 19:37:34 host ollama[4086349]: srv   find_better:    - prompt with length    4771, lcp =     848, f_keep = 0.178, f_sim = 0.593
+12月 16 19:37:34 host ollama[4086349]: slot       select: id  0 | task -1 |  - checking sim = 0.593 (848/1430) > 0.100
+12月 16 19:37:36 host ollama[4086349]: srv   select: id  0 | task -1 | selected slot by id (0)
+12月 16 19:37:37 host ollama[4086349]: slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.998 (> 0.100 thold), f_keep = 1.000

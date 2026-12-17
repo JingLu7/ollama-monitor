@@ -18,7 +18,25 @@ const baselinePath = join(root, '.tmp', 'parser-baseline.js')
 
 // deepEq：逐字段全等，NaN 用 Number.isNaN 判等（NaN==NaN 视为一致），
 // 其余用 Object.is（区分 +0/-0，且不做 JSON 序列化的 null 误判）。
+// P1-5（11-task）：gin 事件新增 durationRaw 字段（原始时长字符串，anomalies
+// detail 记原始时长用，《06》四.5）——基线 parser.js 无此字段，属预期内
+// 增量（只加字段、不改现有字段语义）。对比前先剥掉新字段，保持「现有字段
+// 全等」的 3a 语义；durationRaw 本身由 parser.test.ts 正例覆盖。
+function stripDurationRaw(v: unknown): unknown {
+  if (typeof v === 'object' && v !== null) {
+    const o = v as Record<string, unknown>
+    if ('durationRaw' in o) {
+      const { durationRaw: _drop, ...rest } = o
+      void _drop
+      return rest
+    }
+  }
+  return v
+}
+
 function deepEq(x: unknown, y: unknown): boolean {
+  x = stripDurationRaw(x)
+  y = stripDurationRaw(y)
   if (Number.isNaN(x as number) && Number.isNaN(y as number)) return true
   if (typeof x === 'object' && x !== null && typeof y === 'object' && y !== null) {
     if (Array.isArray(x) !== Array.isArray(y)) return false

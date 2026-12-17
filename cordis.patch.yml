@@ -2,5 +2,10 @@
     - id: ollama-monitor
       name: '@local/dsh-ollama-monitor'
       config:
-        retentionDays: 7
+        # P1-6（12-task）：保留期拆两键。旧 retentionDays 已废弃（映射到
+        # rawRetentionDays、taskRetentionDays 取默认 30），显式写新键避免
+        # 启动打 deprecation 日志。语义与旧值一致：原始日志 7 天、任务明细
+        # 用新默认 30 天（升级影响见《03-部署与安装》）。
+        taskRetentionDays: 30
+        rawRetentionDays: 7
         staleAfterMinutes: 30

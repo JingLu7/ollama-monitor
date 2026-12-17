@@ -151,7 +151,7 @@ describe('21 kind 正例（真实日志脱敏样本 → 期望事件全字段）
   it('gin（秒级 1.61s，推理端点 inference=true）', () => {
     expect(parseLine(KINDS[19]!, NOW)).toEqual({
       ts: parseTimestamp(KINDS[19]!, NOW), taskId: null, kind: 'gin',
-      data: { status: 200, seconds: 1.61, ip: '192.0.2.100', method: 'POST', path: '/v1/chat/completions', inference: true },
+      data: { status: 200, seconds: 1.61, ip: '192.0.2.100', method: 'POST', path: '/v1/chat/completions', inference: true, durationRaw: '1.61s' },
     })
   })
 })
@@ -300,5 +300,128 @@ describe('边界（畸形行不抛异常 + parseLines 丢 null）', () => {
   })
   it('parseLines 全无效行 → 空数组', () => {
     expect(parseLines(['', 'x', 'y'], NOW)).toEqual([])
+  })
+})
+
+// ===== P1-3 prompt-progress（09-task A-6，PP-1~PP-6）=====
+// 样本为真实 journal 行形态（slot print_timing 前缀 + task N | prompt processing）。
+// 意见书 §3.1 正则 node 复现全过；深度研究书 §一第 11 条 3 条真实行（含 task 0、
+// 缓存命中）全 MATCH。PP-6 专防 TS 迁移真值判断误杀 task 0（深度研究书 §五）。
+const PP = '12月 14 11:29:43 host ollama[1]: slot print_timing: id  0 | task '
+describe('prompt-progress（P1-3 prefill 实时进度，PP-1~PP-6）', () => {
+  it('PP-1 正例：中途值 progress=0.24 → 各字段精确', () => {
+    const line = PP + '143478 | prompt processing, n_tokens =  67917, progress = 0.24, t =  12.34 s / 5503.72 tokens per second'
+    expect(parseLine(line, NOW)).toEqual({
+      ts: parseTimestamp(line, NOW), taskId: 143478, kind: 'prompt-progress',
+      data: { nTokens: 67917, progress: 0.24, tSec: 12.34, tokPerSec: 5503.72 },
+    })
+  })
+  it('PP-2 正例：末值行 progress=1.00', () => {
+    const line = PP + '143478 | prompt processing, n_tokens = 282982, progress = 1.00, t =  53.58 s / 5281.30 tokens per second'
+    const e = parseLine(line, NOW)
+    expect(e).not.toBeNull()
+    expect(e!.kind).toBe('prompt-progress')
+    expect((e as Extract<TaskEvent, { kind: 'prompt-progress' }>).data.progress).toBe(1)
+  })
+  it('PP-3 反例：prompt-eval 行不匹配 prompt-progress', () => {
+    const line = '12月 14 11:30:36 host ollama[1]: slot print_timing: id  0 | task 143478 | prompt eval time =   53580.00 ms / 282982 tokens (    0.19 ms per token,  5281.30 tokens per second)'
+    const e = parseLine(line, NOW)
+    expect(e).not.toBeNull()
+    expect(e!.kind).toBe('prompt-eval') // 不被误判为 prompt-progress
+  })
+  it('PP-4 反例：缺 progress 字段的畸形行 → null', () => {
+    const line = PP + '143478 | prompt processing, n_tokens =  67917, t =  12.34 s / 5503.72 tokens per second'
+    expect(parseLine(line, NOW)).toBeNull()
+  })
+  it('PP-5 反例：无 task N | 前缀 → null', () => {
+    const line = '12月 14 11:29:43 host ollama[1]: slot print_timing: id  0 | prompt processing, n_tokens =  67917, progress = 0.24, t =  12.34 s / 5503.72 tokens per second'
+    expect(parseLine(line, NOW)).toBeNull()
+  })
+  it('PP-6 正例：task 0 不被当假值丢弃（深度研究书 §五）', () => {
+    const line = PP + '0 | prompt processing, n_tokens =  13824, progress = 0.11, t =   3.03 s / 4562.38 tokens per second'
+    const e = parseLine(line, NOW)
+    expect(e).not.toBeNull()
+    expect(e!.kind).toBe('prompt-progress')
+    expect(e!.taskId).toBe(0) // taskId=0 是合法任务号，不被误杀
+  })
+})
+
+// ===== P2-1（13-task A-7 步骤 7.1）：slot-select 正例三条 + 反例五条 =====
+// 样本取自 fixtures/p21-slot.log（2026-12-16 真实 journal 行，journalctl -u ollama）。
+// 正例：① 新版 LCP；② 新版 LRU（带 n_tokens）；③ 旧版 LRU（无 n_tokens，
+// 深度研究书 §六 版本漂移防静默丢数据）。
+// 反例：④ find_better 不匹配；⑤ checking sim 不匹配；⑥ selected slot by id
+// 不匹配（拍板 #6 已知变体登记不解析）；⑦ task -1 不得成合法 taskId；
+// ⑧ 括号比较段不吞进数值。
+const P21 = fixture('p21-slot.log')
+// 样本行时间 12月 16，用 2026-12-16 12:00 注入（同 NOW 手法，防未来回退干扰）。
+const NOW_P21 = new Date(2026, 11, 16, 12, 0, 0)
+
+describe('P2-1 slot-select 正例（真实日志样本）', () => {
+  it('SS-1 正例：新版 LCP 行 → reason=similarity、slotId/fSim/thold/fKeep 精确', () => {
+    const e = parseLine(P21[0]!, NOW_P21)
+    expect(e).not.toBeNull()
+    expect(e!.kind).toBe('slot-select')
+    expect(e!.taskId).toBeNull() // task -1 占位前缀，归属由 pending-slot 处理
+    const d = (e as Extract<TaskEvent, { kind: 'slot-select' }>).data
+    expect(d.reason).toBe('similarity')
+    if (d.reason !== 'similarity') return
+    expect(d.slotId).toBe(0)
+    expect(d.fSim).toBe(0.680)
+    expect(d.thold).toBe(0.100)
+    expect(d.fKeep).toBe(0.733)
+  })
+  it('SS-2 正例：新版 LRU 行（带 n_tokens）→ reason=lru、nTokens/tLast 精确', () => {
+    const e = parseLine(P21[1]!, NOW_P21)
+    expect(e).not.toBeNull()
+    expect(e!.kind).toBe('slot-select')
+    expect(e!.taskId).toBeNull()
+    const d = (e as Extract<TaskEvent, { kind: 'slot-select' }>).data
+    expect(d.reason).toBe('lru')
+    if (d.reason !== 'lru') return
+    expect(d.slotId).toBe(0)
+    expect(d.nTokens).toBe(1285)
+    expect(d.tLast).toBe(3637896474664)
+  })
+  it('SS-3 正例：旧版 LRU 行（无 n_tokens，版本漂移）→ nTokens=null、tLast 精确', () => {
+    const e = parseLine(P21[2]!, NOW_P21)
+    expect(e).not.toBeNull()
+    expect(e!.kind).toBe('slot-select')
+    const d = (e as Extract<TaskEvent, { kind: 'slot-select' }>).data
+    expect(d.reason).toBe('lru')
+    if (d.reason !== 'lru') return
+    expect(d.nTokens).toBeNull() // 可选捕获组：旧版 ollama 无此字段
+    expect(d.tLast).toBe(3138893820803)
+  })
+})
+
+describe('P2-1 slot-select 反例（本期不解析的三类 + 数值边界）', () => {
+  it('SS-4 反例：find_better 候选行 → null（拍板 #5，量级 10 倍不解析）', () => {
+    expect(parseLine(P21[3]!, NOW_P21)).toBeNull()
+  })
+  it('SS-5 反例：checking sim 中间比较行 → null（信息与 f_sim_best 重叠）', () => {
+    expect(parseLine(P21[4]!, NOW_P21)).toBeNull()
+  })
+  it('SS-6 反例：selected slot by id 变体 → null（拍板 #6 已知变体登记不解析）', () => {
+    expect(parseLine(P21[5]!, NOW_P21)).toBeNull()
+  })
+  it('SS-7 反例：task -1 不得被解析成合法 taskId（任何 slot-select 事件 taskId=null）', () => {
+    for (const i of [0, 1, 2, 6]) {
+      const e = parseLine(P21[i]!, NOW_P21)
+      expect(e).not.toBeNull()
+      expect(e!.taskId).toBeNull()
+      expect(e!.taskId).not.toBe(-1)
+    }
+  })
+  it('SS-8 反例/边界：括号比较段 (> 0.100 thold) 不吞进 f_sim_best/f_keep 数值', () => {
+    const e = parseLine(P21[6]!, NOW_P21)
+    expect(e).not.toBeNull()
+    const d = (e as Extract<TaskEvent, { kind: 'slot-select' }>).data
+    expect(d.reason).toBe('similarity')
+    if (d.reason !== 'similarity') return
+    expect(d.fSim).toBe(0.998) // 不是 0.998 吞括号段
+    expect(d.fKeep).toBe(1.000)
+    expect(Number.isFinite(d.fSim)).toBe(true)
+    expect(Number.isFinite(d.fKeep)).toBe(true)
   })
 })

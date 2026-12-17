@@ -1,0 +1,964 @@
+/**
+ * Ollama task monitor Host service (SQLite edition).
+ *
+ * Follows `journalctl -u ollama -f`, parses every task-relevant line into a
+ * task state machine, persists to SQLite (survives code updates), keeps raw
+ * journal lines per task, and serves list/detail/stats over HTTP routes.
+ *
+ * Pure read-only monitoring; no agent tools.
+ *
+ * 迁自 index.js（07-task A-4，执行书 §二）：constructor/Service.init/
+ * detectLocalIps/migrateOldData/loadRecentTasks/rowToTask/persistTask/
+ * checkBusy/scanStale/startupReconcile/handleRoute 逻辑原样；processLine
+ * 调用点保留（状态机入口），内部改调 applyEvent（src/state-machine.ts）。
+ * journal 生命周期拆去 src/host/journal.ts（JournalFollower）。
+ *
+ * 不做：不引入 /v1/ 新路由（05 已落地，只搬）；不动 P0-4 匹配规则（精确化批
+ * 留后）；不修 catch 吞错以外的任何行为——只把裸吞 catch 改为带前缀日志
+ * （《04-开发规格书》编码规范 2「裸吞要改成带上下文日志」）。
+ */
+import { networkInterfaces } from 'node:os'
+import { join } from 'node:path'
+import { Service } from '@deepseek-ai/cordis'
+import type { Context } from '@deepseek-ai/cordis'
+import z from '@deepseek-ai/schemastery'
+import type { DatabaseSync } from 'node:sqlite'
+import {
+  openDatabase, upsertTask, insertRawLine, queryTasks,
+  deleteOldTasks, deleteOldRaw, listExpiredTaskIds, migrateFromBak,
+  insertAnomaly, ANOMALY_TASK_ID_UNATTRIBUTED,
+  insertGpuSample, deleteOldGpuSamples, insertMetric,
+} from '../store.ts'
+import { parseLine } from '../parser.ts'
+import { ModelLoadTracker } from '../model-load.ts'
+import { CacheSaveTracker } from '../cache-save.ts'
+import { applyEvent, type ApplyEventContext } from '../state-machine.ts'
+import { JournalFollower, type JournalSnapshot } from './journal.ts'
+import { GpuFollower, type GpuSample } from './gpu.ts'
+import { dispatchRoute } from './routes.ts'
+import { EventBus } from './events.ts'
+import type { MemoryTask, TaskEvent, TaskRecord, TaskRow, PendingSlotDecision } from '../types.ts'
+import './webserver.d.ts'
+
+// P1-6（12-task A-3，执行书 §二 A-3）：保留期拆 taskRetentionDays/rawRetentionDays。
+// 三个保留期键都**不带 .default()**，默认值由 resolveRetention 映射逻辑给出
+// （集中一处）：带 .default() 会让"用户没配"与"配了默认值"在解析后的 config
+// 里不可区分，旧键 deprecation 判定就失效（schemastery 实测：.default(7) 会把
+// 缺省的 rawRetentionDays 填成 7）。旧键 retentionDays 也不带 default：用户
+// 没配时 task=30/raw=7 是"无任何配置"的自然默认，deprecation 只在用户显式配
+// 了旧键且无新键时才打（执行书 §五.6：启动打一次）。
+// 注意：无 .default() 的键 schemastery 类型推断为必选（ObjectT），但 cordis
+// 运行时只校验用户提供的键、缺键不报错——故 OllamaConfig 类型手工标注可选
+// （与运行时语义一致），测试与构造方只配旧键或只配新键都合法。
+const ConfigSchema = z.object({
+  retentionDays: z.number().min(1).max(90),
+  taskRetentionDays: z.number().min(1).max(365),
+  rawRetentionDays: z.number().min(1).max(90),
+  dbPath: z.string().default(''),
+  // P0-2: stale 兜底阈值（分钟）。min 1 防 0 导致刚启动全标 stale；
+  // max 1440 防配置笔误设成几天。Config 变化时 cordis 重建 Service 实例，无需热更新逻辑。
+  staleAfterMinutes: z.number().min(1).max(1440).default(30),
+})
+type OllamaConfig = {
+  retentionDays?: number
+  taskRetentionDays?: number
+  rawRetentionDays?: number
+  dbPath: string
+  staleAfterMinutes: number
+}
+
+/** 保留期解析结果（天）。 */
+interface ResolvedRetention {
+  taskRetentionDays: number
+  rawRetentionDays: number
+  /** 旧键 retentionDays 被使用（存在且无新键）→ 构造时打一次 deprecation 日志。 */
+  legacyUsed: boolean
+}
+
+/**
+ * P1-6（12-task A-3，讨论书 §二.4 / 执行书 §五.2）：保留期映射规则，**集中
+ * 一处**（不在 schema/构造/清理三处重复）：
+ * - 新键存在时：taskRetentionDays、rawRetentionDays 各自生效。
+ * - 旧 retentionDays 存在、新键缺失时：rawRetentionDays = retentionDays
+ *   （映射）；taskRetentionDays = 30（默认，**不映射旧值**——单一保留期产物，
+ *   任务明细本该留更久；用户只改一个旧键不应被悄悄改两处行为）。
+ * - 都没有：task=30、raw=7（新默认）。
+ * 输入用 cordis 校验后的 config（旧键超 1–90 范围已被 schema 拦下）。
+ */
+function resolveRetention(config: { retentionDays?: number; taskRetentionDays?: number; rawRetentionDays?: number }): ResolvedRetention {
+  const task = config.taskRetentionDays
+  const raw = config.rawRetentionDays
+  if (task !== undefined || raw !== undefined) {
+    return { taskRetentionDays: task ?? 30, rawRetentionDays: raw ?? 7, legacyUsed: false }
+  }
+  if (config.retentionDays !== undefined) {
+    return { taskRetentionDays: 30, rawRetentionDays: config.retentionDays, legacyUsed: true }
+  }
+  return { taskRetentionDays: 30, rawRetentionDays: 7, legacyUsed: false }
+}
+
+/**
+ * Follows the ollama journal, maintains a task state machine in SQLite,
+ * keeps raw journal lines per task, and serves snapshots over HTTP.
+ */
+export class OllamaMonitor extends Service {
+  static inject = ['webServer']
+  static Config = ConfigSchema
+
+  /** P1-6（12-task）：任务明细保留期（ms），tasks 表清理 + stats 窗口共用。 */
+  taskRetentionMs: number
+  /** P1-6（12-task）：原始日志保留期（ms），task_raw 按行 ts 清理 + gpu_samples 清理共用。 */
+  rawRetentionMs: number
+  /**
+   * P1-6 兼容保留：stats 窗口（RouteDeps.retentionMs）= taskRetentionMs
+   * （computeStats 的 cutoff 走 end_ts，是任务层口径；执行书 §二 A-3
+   * 「computeStats 的 retentionMs 调用点随口径改」）。保留字段名兼容既有
+   * 测试注入点（retentionMs: svc.retentionMs）；新代码用 taskRetentionMs。
+   */
+  retentionMs: number
+  staleAfterMs: number
+  dbPath: string
+
+  /** In-memory task state mirror: taskId -> task record (for live view). */
+  tasks: Map<number, MemoryTask>
+  /**
+   * P0-4 A-1 待匹配集合：GIN/prompt-mem 匹配只扫此 Set（taskId -> true）。
+   * task-start 时加入；release 完成时移除（该任务不再被 GIN/prompt-mem
+   * 匹配到）；cleanupTimer 删 DB 行时同步清理。不给任务对象加 matched
+   * 语义位，改动面最小（执行书 §二 A-1 定稿、§七留痕 5）。
+   */
+  unmatched: Set<number>
+  /** Current busy state. */
+  busy = false
+  /** Local IPs for source classification. */
+  localIps: string[]
+  /** Cordis context（Service 基类 protected ctx 的本地镜像，构造器内赋值）。 */
+  private cordisCtx: Context
+  /** Current task receiving sampler-params lines (no taskId on those lines). */
+  currentTaskId: number | null = null
+  /**
+   * P0-4 A-2：本行原始日志的归属覆盖。GIN/prompt-mem 匹配成功时置为匹配
+   * 到的 taskId（processLine 末尾统一消费并复位）；其余行为 null（按
+   * currentTaskId 落）。匹配不到时保持 null → 无主行诚实丢弃，不落错任务。
+   */
+  rawLineTaskId: number | null = null
+  /** Disposed flag. */
+  disposed = false
+  /**
+   * P2-1（13-task A-5）：pending-slot 缓存（深度恒为 1，不是队列）。
+   * slot-select 结论行到达只存不挂、下一条 task-start 回填进任务并清空。
+   * 归属依据：selected 行在 processing task **之前**到达（讨论书 §一.3 实测，
+   * 与任务 1:1 严格交替 33626/33626，深度研究书 §二）→ 精确归属。
+   * 并发 >1 时多 slot 的 selected 行交错，退化为"最近一条 selected 给下一个
+   * 开始的任务"、可能错配（标注在字段注释 + 《02-设计书》，UI 不体现）。
+   */
+  pendingSlot: PendingSlotDecision | null = null
+  /**
+   * P2-2（14-task A-3/A-4）：模型加载关联状态机（内存 Map、不落库）。
+   * 8 类加载/显存/内存行在 processLine 独立分支喂入（不进任务状态机），
+   * 完成锚到达时组装 model-load 直写 metrics；gpu/sys memory 行到达即写
+   * memory metric。超时清理由 cleanupTimer 编排（pruneTimedOut）。
+   */
+  modelLoadTracker: ModelLoadTracker
+  /**
+   * P2-3（15-task A-3/A-4）：save/update 配对状态机（内存 Map、不落库）。
+   * cache-save-time/cache-save-size 行在 processLine 独立分支喂入（不进任务
+   * 状态机），5s 窗口合并/残缺落库直写 cache-save；cache-state 行到达即直写
+   * cache-pool（不经本状态机）。超时清理由 cleanupTimer 编排（pruneTimedOut）。
+   */
+  cacheSaveTracker: CacheSaveTracker
+  db: DatabaseSync
+  bootTs: number
+  private cleanupTimer: ReturnType<typeof setInterval> | null = null
+  private staleTimer: ReturnType<typeof setInterval> | null = null
+  /** journal 生命周期（startJournal/stopJournal/快照；02-task 重连逻辑在内）。 */
+  journal: JournalFollower
+  /**
+   * 2026-12-16：NVIDIA 显卡持续采集（nvidia-smi dmon 跟随，仿 journal）。
+   * 每条采样落 gpu_samples 表 + 更新内存镜像 latest；/gpu 路由读镜像，
+   * /gpu/history 路由读表。保留期复用 cleanupTimer（与任务同 retentionMs）。
+   */
+  gpu: GpuFollower
+  /**
+   * P2-5（16-task 执行书 A-2~A-6）：SSE 事件总线——环形缓冲 + id 计数器 +
+   * Set 广播 + 全局心跳。processLine 只入队 + 通知（task-start/release/
+   * anomaly 三处事件源），不直接 res.write；/v1/events 路由经 RouteDeps
+   * 注入（dispatchRoute）。dispose 时全清（构造器 cleanup effect）。
+   */
+  events: EventBus
+
+  constructor(ctx: Context, config: OllamaConfig) {
+    super(ctx, 'ollamaMonitor')
+    this.cordisCtx = ctx
+    // P1-6（12-task A-3）：保留期映射集中一处（resolveRetention）——新键各自
+    // 生效；旧 retentionDays 映射到 raw、task 取默认 30 不映射旧值。
+    const retention = resolveRetention(config)
+    this.taskRetentionMs = retention.taskRetentionDays * 24 * 60 * 60 * 1000
+    this.rawRetentionMs = retention.rawRetentionDays * 24 * 60 * 60 * 1000
+    // 兼容字段：stats 窗口（RouteDeps.retentionMs）取任务层（taskRetentionMs）。
+    // computeStats 的 cutoff 走 end_ts，是任务层口径；UI"最近 7 天"标题是固定
+    // 文案、按 days 数组实际行数渲染，默认 30 天保留下 days 最多 30 行，无行为
+    // 回归（执行书 §二 A-3「computeStats 的 retentionMs 调用点随口径改」）。
+    this.retentionMs = this.taskRetentionMs
+    // 旧键 deprecation：启动时打一次（配置解析层，不在每小时清理里刷——
+    // 深度研究书 §六.3）。cordis Config 变化时重建 Service 实例，构造即"启动"。
+    if (retention.legacyUsed) {
+      console.log("ollama-monitor: config key 'retentionDays' is deprecated (maps to rawRetentionDays; taskRetentionDays defaults to 30). Set taskRetentionDays/rawRetentionDays explicitly; it will be removed in two minor versions.")
+    }
+    this.staleAfterMs = config.staleAfterMinutes * 60 * 1000
+    this.dbPath = config.dbPath !== '' ? config.dbPath
+      : join(process.env.HOME ?? '/tmp', '.dsh', 'storages', 'ollama_monitor.sqlite')
+
+    this.tasks = new Map()
+    this.unmatched = new Set()
+    this.localIps = this.detectLocalIps()
+    this.bootTs = Date.now()
+
+    // Open SQLite and migrate old data.
+    this.db = openDatabase(this.dbPath)
+    // P2-2（14-task A-3）：模型加载关联状态机（依赖 db；写入走 insertMetric）。
+    this.modelLoadTracker = new ModelLoadTracker(this.db)
+    // P2-3（15-task A-3）：save/update 配对状态机（依赖 db；写入走 insertMetric）。
+    this.cacheSaveTracker = new CacheSaveTracker(this.db)
+    this.migrateOldData()
+    this.loadRecentTasks()
+    // P0-2 启动收口（方案 D）：加载后立即清脏行 + 一次性 SQLite 收口窗口外脏行。
+    this.startupReconcile()
+
+    // journal 生命周期对象（deps 注入 processLine/isDisposed）。
+    this.journal = new JournalFollower({
+      processLine: (line) => this.processLine(line),
+      isDisposed: () => this.disposed,
+    })
+    this.journal.bootTsRef = () => this.bootTs
+
+    // 2026-12-16：GPU 采集生命周期对象（deps 注入 onSample/isDisposed）。
+    // 每条采样落库 + 更新镜像；采集间隔 1s（与 dmon -d 1 一致）。
+    this.gpu = new GpuFollower({
+      onSample: (sample: GpuSample) => this.persistGpuSample(sample),
+      isDisposed: () => this.disposed,
+    }, 1)
+
+    // P2-5（16-task）：SSE 事件总线（环形缓冲 + 广播 + 心跳；不落库）。
+    this.events = new EventBus()
+
+    // Register HTTP routes.
+    ctx.effect(() => ctx.webServer.register({
+      kind: 'prefix', path: '/api/ollama-monitor',
+      handler: (req, res) => this.handleRoute(req, res),
+    }), 'ollama-monitor.routes')
+
+    // Start journal follower after init.
+    this.cordisCtx.effect(() => () => { this.disposed = true; this.journal.stopJournal(); this.events.dispose() }, 'ollama-monitor.cleanup')
+  }
+
+  /** Async init: start journal following. */
+  async [Service.init](): Promise<void> {
+    this.journal.startJournal(this.bootTs)
+    // 2026-12-16：启动 GPU 采集（dmon 跟随 + 一次性元数据查询）。
+    this.gpu.start()
+    this.cordisCtx.effect(() => () => { this.gpu.stop() }, 'ollama-monitor.gpu-cleanup')
+    // Periodic cleanup of old data.
+    // P1-6（12-task A-2）：清理分表化——tasks 按 taskRetentionMs、task_raw 按
+    // 行 ts（rawRetentionMs、只对已结束任务）、gpu_samples 随 raw 层、metrics
+    // 永久保留不碰。store 只管 DB、这里只管编排（为 P1-1 留接缝）。
+    this.cleanupTimer = setInterval(() => {
+      if (this.disposed) return
+      try {
+        // P1-6：task_raw 按行 ts 独立清理（只对已结束任务生效；走 idx_task_raw_ts）。
+        // **必须先于 deleteOldTasks**：deleteOldRaw 的"已结束任务"子查询查
+        // tasks 表，任务行先删则其 raw 行永远匹配不到、变孤儿（没人再清）。
+        deleteOldRaw(this.db, Date.now() - this.rawRetentionMs)
+        // P0-4 A-4（B2 顺手修，执行书 §二 A-4）：删 DB 行的同时把被清理任务
+        // 从内存 tasks Map 与 unmatched 集合移除——此前 tasks 只进不出，
+        // getMostRecentActiveTask 每次 O(n) 全量扫，长期运行劣化。
+        const taskCutoff = Date.now() - this.taskRetentionMs
+        const expiredIds = listExpiredTaskIds(this.db, taskCutoff)
+        deleteOldTasks(this.db, taskCutoff)
+        for (const id of expiredIds) {
+          this.tasks.delete(id)
+          this.unmatched.delete(id)
+        }
+        // 2026-12-16：GPU 采样清理（复用 cleanupTimer，不另起定时器）。
+        // P1-6 归属：随 raw 层（rawRetentionMs）——GPU 采样是短期遥测明细、
+        // 与原始日志同层（见执行日志 2026-12-16 决定；执行书未涵盖此项，
+        // gpu_samples 是 12-task 之后新增的表）。
+        deleteOldGpuSamples(this.db, Date.now() - this.rawRetentionMs)
+        // P2-2（14-task A-3）：加载关联状态机超时清理——开始锚到达后 120s
+        // 未完成 → 丢弃条目、不产生事件（ollama 崩溃/加载未完成场景）。
+        // 复用 cleanupTimer 不另起定时器（与 12-task 清理编排同构）；小时级
+        // 粒度对 120s 窗口足够粗（丢弃只影响残缺条目的事件产出，不影响
+        // 完整加载——完整加载在完成锚时已出 Map）。
+        this.modelLoadTracker.pruneTimedOut(Date.now())
+        // P2-3（15-task A-3）：save/update 配对状态机超时清理——save 行到达后
+        // 5s 未等到 update → 落残缺 {saveMs, updateMs: null}、清 Map 条目；
+        // 暂存大小行同窗口过期 → 落孤儿行。复用 cleanupTimer 不另起定时器；
+        // 小时级粒度对 5s 窗口足够粗（残缺行在超时清理时才落库，配对率统计
+        // 的 saveMs=null 占比不受影响——拆散配对本来就落 null）。
+        this.cacheSaveTracker.pruneTimedOut(Date.now())
+      } catch (error) {
+        console.error('ollama-monitor: cleanup failed:', error instanceof Error ? error.message : String(error))
+      }
+    }, 60 * 60 * 1000)
+    this.cordisCtx.effect(() => () => { if (this.cleanupTimer !== null) clearInterval(this.cleanupTimer) }, 'ollama-monitor.cleanup-timer')
+
+    // P0-2: 每分钟扫描 stale（方案 D 的内存通道；与 cleanupTimer 同构）。
+    // 启动时已在 loadRecentTasks 后立即收口一次（见 startupReconcile），
+    // 这里只负责运行期新中断的任务。
+    this.staleTimer = setInterval(() => {
+      if (this.disposed) return
+      try { this.scanStale() } catch (e) { console.error('ollama-monitor: stale scan failed:', e instanceof Error ? e.message : String(e)) }
+    }, 60 * 1000)
+    this.cordisCtx.effect(() => () => { if (this.staleTimer !== null) clearInterval(this.staleTimer) }, 'ollama-monitor.stale-timer')
+  }
+
+  /** Detect local IPv4 addresses. */
+  detectLocalIps(): string[] {
+    const ips = ['127.0.0.1', '::1']
+    for (const addrs of Object.values(networkInterfaces())) {
+      for (const addr of addrs ?? []) {
+        if (addr.family === 'IPv4' && !addr.internal) ips.push(addr.address)
+      }
+    }
+    return ips
+  }
+
+  /** Migrate old .bak JSON data from the storage domain into SQLite. */
+  migrateOldData(): void {
+    const bakDir = join(process.env.HOME ?? '/tmp', '.dsh', 'storages', 'ollama_monitor_tasks', 'tasks')
+    try {
+      const count = migrateFromBak(this.db, bakDir)
+      if (count > 0) console.log(`ollama-monitor: migrated ${count} tasks from old storage`)
+    } catch (error) {
+      console.error('ollama-monitor: migration failed:', error instanceof Error ? error.message : String(error))
+    }
+  }
+
+  /** Load recent tasks from SQLite into memory for the live view. */
+  loadRecentTasks(): void {
+    try {
+      const rows = queryTasks(this.db, { limit: 200 })
+      for (const row of rows) {
+        this.tasks.set(row.task_id, this.rowToTask(row))
+      }
+      // P0-4 A-1：加载路径同步重建待匹配集合——running 的任务才可被
+      // GIN/prompt-mem 匹配（completed/stale 已终态，不再接收归属）。
+      for (const [taskId, t] of this.tasks) {
+        if (t.status === 'running') this.unmatched.add(taskId)
+      }
+      // Determine busy state from running tasks.
+      this.busy = [...this.tasks.values()].some(t => t.status === 'running')
+    } catch (error) {
+      console.error('ollama-monitor: load failed:', error instanceof Error ? error.message : String(error))
+    }
+  }
+
+  /** Convert a SQLite row to a task object. */
+  rowToTask(row: TaskRow): MemoryTask {
+    return {
+      taskId: row.task_id,
+      // P0-6 (05-task 执行书 A-6 / 拍板①): v1.0 Task 字段集 41 字段，补
+      // createdAt 映射（DB 列 created_ts 已存在，store.js v3）。v1 与旧路径
+      // 都补——《06》Task 对象是共用规格，「只增字段不算破坏」。
+      // model/endpoint 暂缺（P1-4 起返回），updated_ts 不映射（《06》只要求 createdAt）。
+      // 注：createdAt 是 API 输出字段（ApiTask），内存对象用 createdTs 承载
+      // 同源值；handleRoute 的 rowToTask 包装补 createdAt（见该处注释）。
+      createdAt: row.created_ts as number,
+      startTs: row.start_ts,
+      endTs: row.end_ts,
+      status: row.status as TaskRecord['status'],
+      // P0-2: 加载路径初始 lastEventTs = row.last_event_ts；旧行该列为 NULL 时
+      // 用 row.start_ts 兜底（不是加载时刻——深度研究书修订 #3：task 202041 类
+      // "start_ts 很旧"的脏行若按加载时刻会算成"刚活动过"而漏判）。
+      lastEventTs: row.last_event_ts ?? row.start_ts,
+      promptTokens: row.prompt_tokens,
+      cacheHit: row.cache_hit === null ? null : row.cache_hit === 1,
+      cacheNPast: row.cache_n_past,
+      cacheSource: row.cache_source,
+      prefillMs: row.prefill_ms,
+      prefillTokens: row.prefill_tokens,
+      prefillMsPerToken: row.prefill_ms_per_token,
+      prefillTokPerSec: row.prefill_tok_per_sec,
+      decodeMs: row.decode_ms,
+      decodeTokens: row.decode_tokens,
+      decodeMsPerToken: row.decode_ms_per_token,
+      decodeTokPerSec: row.decode_tok_per_sec,
+      totalMs: row.total_ms,
+      totalTokens: row.total_tokens,
+      truncated: row.truncated === null ? null : row.truncated === 1,
+      releaseNTokens: row.release_n_tokens,
+      liveGen: row.live_gen,
+      liveTg: row.live_tg,
+      httpStatus: row.http_status,
+      httpSeconds: row.http_seconds,
+      httpIp: row.http_ip,
+      httpMethod: row.http_method,
+      httpPath: row.http_path,
+      httpLocal: row.http_local === null ? null : row.http_local === 1,
+      // P1-4（10-task A-3）：endpoint/model 映射（旧库无列时 row.endpoint/
+      // row.model 为 undefined，?? null 归一）。
+      endpoint: row.endpoint ?? null,
+      model: row.model ?? null,
+      memoryMiB: row.memory_mib,
+      memoryCheckpoints: row.memory_checkpoints,
+      samplerParams: row.sampler_params,
+      checkpointCount: row.checkpoint_count,
+      checkpointSizeMiB: row.checkpoint_size_mib,
+      graphsReused: row.graphs_reused,
+      graphReallocsSame: row.graph_reallocs_same,
+      graphReallocsChanged: row.graph_reallocs_changed,
+      slotId: row.slot_id,
+      nCtxSlot: row.n_ctx_slot,
+      nKeep: row.n_keep,
+      initSamplerMs: row.init_sampler_ms,
+      // P2-1（13-task A-3）：slot 三列映射（旧库无列/旧行 NULL 时 ?? null 归一，
+      // 与 endpoint/model 的 P1-4 注记同例——row.endpoint 可能 undefined）。
+      slotReason: row.slot_reason ?? null,
+      fSim: row.f_sim ?? null,
+      fKeep: row.f_keep ?? null,
+      // 基线忠实迁移：rowToTask 不返回 samplerChain/cachedTokens/createdTs
+      // （基线 index.js:231-283 同样不返回；这 3 个字段仅 getOrCreateTask 初始化）。
+      // MemoryTask 类型要求这 3 字段存在——用 as 断言绕过（基线 JS 无类型检查，
+      // rowToTask 返回对象本来就没有这 3 字段，API 输出也不含）。
+    } as MemoryTask
+  }
+
+  /**
+   * P1-3（09-task A-4）：把内存里的 prefill 实时进度合并进 DB 行，供 running
+   * 任务的列表/详情接口显示。DB 无 live_prompt_progress 列（拍板 1.3 只存内存），
+   * rowToTask 产出的对象这两个字段为 undefined；running 且内存有镜像时用内存值
+   * 覆盖；completed/stale 显式置 null（验收 3「消失」语义：running 才显示，
+   * 非 running 字段恒为 null，与 ApiTask 类型 `number | null` 契约一致，
+   * 不让字段在响应里忽有忽无）。意见书 §7.3 定稿函数；list 与 detail 两路由共用。
+   */
+  mergeLiveProgress(task: MemoryTask): MemoryTask {
+    const mem = this.tasks.get(task.taskId)
+    if (mem !== undefined && mem.status === 'running') {
+      // ?? null：加载路径（loadRecentTasks→rowToTask）不产出这两字段（undefined），
+      // 尚无进度行的 running 任务归一为 null，防 UI `!== null` 把 undefined 当真。
+      task.livePromptProgress = mem.livePromptProgress ?? null
+      task.livePromptTokPerSec = mem.livePromptTokPerSec ?? null
+    } else {
+      task.livePromptProgress = null
+      task.livePromptTokPerSec = null
+    }
+    return task
+  }
+
+  /** Process one journal line: update state machine + persist + store raw. */
+  processLine(line: string): void {
+    const event = parseLine(line)
+    // P0-1 步骤 1：lastSeenTs / parseFailCount 维护（执行书 §2.2 步骤 1）。
+    // 口径：journal 有产出（本函数被调用即证明有行）但解析不出事件（event===null）
+    // 或解析出事件但 ts=null（时间戳不可解析）→ parseFailCount++（连续解析失败行
+    // 信号，status 快照侧呈现 'degraded'）；解析成功且 ts 非 null → lastSeenTs
+    // 更新（**仅此用途**，--since 锚点，不参与 gap 计算）+ parseFailCount 归零。
+    if (event !== null && event.ts !== null) {
+      this.journal.state.lastSeenTs = event.ts
+      this.journal.state.parseFailCount = 0
+    } else {
+      this.journal.state.parseFailCount++
+    }
+    if (event === null) return
+
+    // P2-2（14-task A-4，执行书 §二 A-4）：模型加载/显存/内存 8 类行独立分支，
+    // **不进任务状态机、不写 tasks/task_raw**——加载序列完全落在
+    // getMostRecentActiveTask 的 120s 窗口内（一次加载 ~24s），误走必把加载
+    // 耗时记到任务头上（讨论书 §三.9 风险具体化）。辅助 kind（开始锚/分层/
+    // KV/明细/模板）只喂加载关联状态机；状态机产出的 model-load 才落库；
+    // gpu-memory/sys-memory 行到达即各写一条 memory metric。
+    if (
+      event.kind === 'model-load-anchor' || event.kind === 'model-load-start'
+      || event.kind === 'model-load-layers' || event.kind === 'kv-buffer'
+      || event.kind === 'kv-detail' || event.kind === 'template-selection'
+      || event.kind === 'gpu-memory' || event.kind === 'sys-memory'
+    ) {
+      try {
+        this.modelLoadTracker.feed(event)
+      } catch (error) {
+        console.error('ollama-monitor: model-load metric write failed:', error instanceof Error ? error.message : String(error))
+      }
+      return
+    }
+
+    // P2-3（15-task A-4，执行书 §二 A-4）：缓存池/保存耗时 3 类行独立分支，
+    // **不进任务状态机、不写 tasks/task_raw**——缓存行峰值每秒约 0.6 条，
+    // 几乎任何时刻都有任务落在 getMostRecentActiveTask 的 120s 窗口内，
+    // 误走必把缓存事件挂到最近任务头上（讨论书 §三.9）。cache-state 行到达
+    // 即直写一条 cache-pool（同秒双 state 行各落一条、不去重，"当前水位"
+    // 取后一条由查询层定）；cache-save-time/cache-save-size 喂配对状态机
+    // （5s 窗口、残缺照落不丢弃），状态机产出才落 cache-save。
+    if (
+      event.kind === 'cache-state' || event.kind === 'cache-save-time'
+      || event.kind === 'cache-save-size'
+    ) {
+      try {
+        if (event.kind === 'cache-state') {
+          insertMetric(this.db, 'cache-pool', event.ts!, {
+            promptCount: event.data.promptCount,
+            sizeMiB: event.data.sizeMiB,
+            limitMiB: event.data.limitMiB,
+          })
+        } else {
+          this.cacheSaveTracker.feed(event)
+        }
+      } catch (error) {
+        console.error('ollama-monitor: cache metric write failed:', error instanceof Error ? error.message : String(error))
+      }
+      return
+    }
+
+    // Track current task for taskId-less lines (sampler params, GIN, prompt-mem).
+    if (event.taskId !== null) this.currentTaskId = event.taskId
+
+    const task = event.taskId !== null ? this.getOrCreateTask(event.taskId) : null
+
+    // P0-2: 每命中该任务刷新 lastEventTs（event.ts 为 null 时不刷新）。
+    // 活跃任务约 3 秒一行 n_gen 持续刷新；真正中断的任务不会再有后续行。
+    if (task !== null && event.ts !== null) task.lastEventTs = event.ts
+
+    // 状态机纯函数（src/state-machine.ts）：22 个 case 分支 + stale 终态守卫
+    // + P2-1 pending-slot 归属。
+    const ctx: ApplyEventContext = {
+      getOrCreateTask: (taskId) => this.getOrCreateTask(taskId),
+      getMostRecentActiveTask: (ts) => this.getMostRecentActiveTask(ts),
+      localIps: this.localIps,
+      persistTask: (t) => this.persistTask(t),
+      checkBusy: () => this.checkBusy(),
+      // P2-1（13-task A-5）：pending-slot 缓存读取（service 侧持有）。
+      getPendingSlot: () => this.pendingSlot,
+    }
+    const result = applyEvent(task, event, ctx)
+
+    // P2-1（13-task A-5）：pending-slot 缓存消费（applyEvent 只产期望终态，
+    // 缓存是 service 状态）：
+    // - slot-select 行到达：写入缓存（只存不挂；孤儿 selected 被下一条覆盖、
+    //   不挂任务不猜）。本行无 task、不落库。
+    // - task-start 回填后：清空缓存（深度恒为 1）。
+    if (event.kind === 'slot-select') {
+      this.pendingSlot = result.pendingSlot
+    } else if (event.kind === 'task-start' && result.slotBackfilled) {
+      this.pendingSlot = null
+    }
+
+    // P0-4 A-1：task-start 进入待匹配集合（applyEvent 不碰 service 状态）。
+    if (event.kind === 'task-start' && task !== null) {
+      this.unmatched.add(task.taskId)
+      this.busy = true
+    }
+    // P2-5（16-task 执行书 A-2）：SSE task-start 事件（E1：只带
+    // taskId/startTs/slotId，不含 promptTokens——new-prompt 行在后，发出时
+    // 必然没有，拍板 #1.15）。processLine 只入队 + 通知，不直接 res.write。
+    // ts=null 的事件不发（与 recordAnomalies 同口径：无时间戳无法去重）。
+    if (event.kind === 'task-start' && task !== null && event.ts !== null) {
+      this.events.publish('task-start', {
+        taskId: task.taskId,
+        startTs: task.startTs,
+        slotId: task.slotId,
+      }, event.ts)
+    }
+    // P0-4 A-1：release 完成后清 currentTaskId + checkBusy（applyEvent 不碰
+    // service 状态；守卫在 applyEvent release 分支，见该文件注释）。
+    if (event.kind === 'release' && task !== null && task.status === 'completed') {
+      if (this.currentTaskId === task.taskId) this.currentTaskId = null
+      this.checkBusy()
+      // P2-5（16-task 执行书 A-2）：SSE task-end 事件。totalMs/cacheHit 可空
+      // 直发不做延迟攒批（拍板 #6：可空理由是"极少数缺失 + 防乱序防御"，
+      // 实测 99.9%+ release 时已可用）。stale 终态守卫下迟到 release 不翻转
+      // status，也不发事件（与状态机口径一致：幽灵行只补字段）。
+      if (event.ts !== null) {
+        this.events.publish('task-end', {
+          taskId: task.taskId,
+          endTs: task.endTs,
+          totalMs: task.totalMs,
+          truncated: task.truncated,
+          cacheHit: task.cacheHit,
+        }, event.ts)
+      }
+    }
+    // idle 归位 busy。
+    if (event.kind === 'idle') this.busy = false
+
+    // Persist to SQLite (fire-and-forget; errors logged)。
+    // 现状语义（index.js:634 原样）：每个有 task 的事件都 persist 一次
+    // （同步逐行写，高频日志下有性能问题，路线图 P1——07 不修）。
+    // P1-3（09-task A-3）：prompt-progress 跳过 persist 与 raw 两处（本人拍板
+    // 卡片 57 选 B）——进度行高频重复（峰值 14 行/秒），逐行 upsert 是写放大、
+    // 无历史价值；进度只存内存，由路由层 mergeLiveProgress 合并给前端。
+    const skipPersist = event.kind === 'prompt-progress'
+    if (task !== null && !skipPersist) this.persistTask(task)
+    // P0-4 A-2：原始行归属 = 匹配结果 ?? currentTaskId；匹配不到则不落
+    // 原始行（无主行诚实丢弃，比落错好，执行书 §二 A-2）。非 GIN/prompt-mem
+    // 行（sampler 参数行等）仍按 currentTaskId 落。
+    // P1-3：prompt-progress 同样跳过 raw（skipPersist 复用，两处都跳过）。
+    const rawTaskId = result.rawLineTaskId !== null ? result.rawLineTaskId : this.currentTaskId
+    if (rawTaskId !== null && !skipPersist) {
+      try { insertRawLine(this.db, rawTaskId, event.ts, line) } catch (error) {
+        console.error('ollama-monitor: insertRawLine failed:', error instanceof Error ? error.message : String(error))
+      }
+    }
+    this.rawLineTaskId = null
+
+    // P1-5（11-task 阶段 1.2，《06》四）：事件到达即写 anomalies（三类）。
+    // 写入时机=事件到达即写（each event → one insert），不做批处理、不做
+    // "release 时统一写"（三类信号到达时机不同：truncated 在 release、swa 在
+    // 任务中途、5xx 在 release 之后晚到）。INSERT OR IGNORE 幂等（唯一索引
+    // 去重，journal 重放条数不变）。ts=null 的事件不落（无时间戳无法去重）。
+    this.recordAnomalies(event)
+  }
+
+  /**
+   * P1-5：按事件类型写 anomalies（《06》四.1/四.2）。三类：
+   * - truncated（fault）：release 事件 truncated=true（输出被上下文截断）。
+   * - swa-reprocess（signal）：cache-miss 事件（forcing full prompt re-processing，
+   *   混合线性注意力全量重算，性能/配置信号，不是任务故障）。
+   * - http-5xx（fault）：GIN 事件 status ≥ 500。无归属（匹配不到任务）时
+   *   task_id 写哨兵 -1（不用 NULL——SQLite 唯一索引对 NULL 不去重，《06》四.4），
+   *   detail 记路径+状态码+IP+原始时长字符串；归属精度受 P0-4 时间窗匹配限制
+   *   （《06》四.4 标注，不捆 P0-4 修复）。
+   * detail 一句话人可读、不含敏感内容（《06》四.1）；5xx 行记原始时长字符串
+   * （durationRaw），不依赖 http_seconds 数值（复合时长解析失败落 0，另案卡片 55）。
+   */
+  private recordAnomalies(event: TaskEvent): void {
+    if (event.ts === null) return
+    const t = event.ts
+    try {
+      switch (event.kind) {
+        case 'release': {
+          if (event.data.truncated && event.taskId !== null) {
+            insertAnomaly(this.db, { taskId: event.taskId, type: 'truncated', ts: t, detail: `输出被截断（truncated=1，n_tokens=${event.data.nTokens}）` })
+            // P2-5（16-task 执行书 A-2）：anomaly 事件源——在 11-task 的
+            // insert 点加一行通知广播器（改动面一行，意见书 §三-8）。
+            this.events.publish('anomaly', { taskId: event.taskId, type: 'truncated', detail: `输出被截断（truncated=1，n_tokens=${event.data.nTokens}）`, ts: t }, t)
+          }
+          break
+        }
+        case 'cache-miss': {
+          if (event.taskId !== null) {
+            insertAnomaly(this.db, { taskId: event.taskId, type: 'swa-reprocess', ts: t, detail: 'SWA 全量重算（forcing full prompt re-processing，性能信号）' })
+            // P2-5：anomaly 事件源（同 release 分支，一行通知）。
+            this.events.publish('anomaly', { taskId: event.taskId, type: 'swa-reprocess', detail: 'SWA 全量重算（forcing full prompt re-processing，性能信号）', ts: t }, t)
+          }
+          break
+        }
+        case 'gin': {
+          if (event.data.status >= 500) {
+            // 归属：GIN 行无 taskId，按状态机同一匹配（getMostRecentActiveTask，
+            // P0-4 时间窗，精度受限见《06》四.4）。匹配不到 → 哨兵 -1 + detail
+            // 记路径+状态码+IP+原始时长字符串（《06》四.4 无归属 5xx 必做）。
+            const target = this.getMostRecentActiveTask(t)
+            if (target !== null) {
+              insertAnomaly(this.db, {
+                taskId: target.taskId, type: 'http-5xx', ts: t,
+                detail: `${event.data.method} ${event.data.path} ${event.data.status} ip=${event.data.ip} 时长=${event.data.durationRaw}`,
+              })
+              // P2-5：anomaly 事件源（http-5xx，有归属）。
+              this.events.publish('anomaly', { taskId: target.taskId, type: 'http-5xx', detail: `${event.data.method} ${event.data.path} ${event.data.status} ip=${event.data.ip} 时长=${event.data.durationRaw}`, ts: t }, t)
+            } else {
+              insertAnomaly(this.db, {
+                taskId: ANOMALY_TASK_ID_UNATTRIBUTED, type: 'http-5xx', ts: t,
+                detail: `${event.data.method} ${event.data.path} ${event.data.status} ip=${event.data.ip} 时长=${event.data.durationRaw} 未关联任务`,
+              })
+              // P2-5：anomaly 事件源（http-5xx，无归属——taskId 哨兵 -1 与
+              // 11-task 一致，不用 null，拍板 #1）。
+              this.events.publish('anomaly', { taskId: ANOMALY_TASK_ID_UNATTRIBUTED, type: 'http-5xx', detail: `${event.data.method} ${event.data.path} ${event.data.status} ip=${event.data.ip} 时长=${event.data.durationRaw} 未关联任务`, ts: t }, t)
+            }
+          }
+          break
+        }
+        default:
+          break
+      }
+    } catch (error) {
+      // fire-and-forget：anomalies 写入失败不阻断主流程（与 persistTask/raw 同口径）。
+      console.error('ollama-monitor: anomaly insert failed:', error instanceof Error ? error.message : String(error))
+    }
+  }
+
+  /** Get or create a task record. */
+  getOrCreateTask(taskId: number): MemoryTask {
+    let task = this.tasks.get(taskId)
+    if (task === undefined) {
+      const now = Date.now()
+      task = {
+        taskId, startTs: 0, endTs: null, status: 'running',
+        // P0-2: 初始 lastEventTs = 创建时刻（第一条事件到达时；加载路径见 rowToTask）。
+        lastEventTs: now,
+        promptTokens: null, cacheHit: null, cacheNPast: null, cacheSource: null,
+        prefillMs: null, prefillTokens: null, prefillMsPerToken: null, prefillTokPerSec: null,
+        decodeMs: null, decodeTokens: null, decodeMsPerToken: null, decodeTokPerSec: null,
+        totalMs: null, totalTokens: null, truncated: null, releaseNTokens: null,
+        liveGen: null, liveTg: null,
+        // P1-3（09-task A-3）：prefill 实时进度，仅内存字段（与 liveGen/liveTg 并列；
+        // DB 无列、persistTask 不写、schema 不升版，拍板 1.3）。
+        livePromptProgress: null, livePromptTokPerSec: null,
+        httpStatus: null, httpSeconds: null, httpIp: null, httpMethod: null, httpPath: null, httpLocal: null,
+        // P1-4（10-task A-2/A-3）：endpoint 占位 null（GIN 行到达后由状态机
+        // 赋值，空串转 null）；model 占位恒 null（P2-2 起填充）。
+        endpoint: null, model: null,
+        memoryMiB: null, memoryCheckpoints: null,
+        samplerParams: null, samplerChain: null,
+        checkpointCount: null, checkpointSizeMiB: null,
+        graphsReused: null, graphReallocsSame: null, graphReallocsChanged: null,
+        slotId: null, nCtxSlot: null, nKeep: null, initSamplerMs: null,
+        // P2-1（13-task A-3）：slot 选择三字段初始化 null（pending-slot 回填前
+        // 与旧任务同为 null；task-start 无前置 selected 时保持 null 不猜，SM-9）。
+        slotReason: null, fSim: null, fKeep: null,
+        cachedTokens: null,
+        createdTs: now,
+      }
+      this.tasks.set(taskId, task)
+    }
+    return task
+  }
+
+  /** Get the most recent task whose start is within a time window before `ts`.
+   *  GIN/prompt-mem lines arrive after release, so match by recency, not status.
+   *
+   *  P0-4 A-0 前提注释（执行书 §二 A-0）：GIN/prompt-mem 时间窗匹配基于
+   *  NUM_PARALLEL=1（单 slot 串行）前提；本机已实证 override.conf
+   *  OLLAMA_NUM_PARALLEL=1（讨论书 §二）。并发调大后必须改用精确关联
+   *  （P0-4 精确化批：30s 窗「最近 release 且未挂过」+ end_ts 匹配），
+   *  否则归属不可靠——密集任务下「最近开始」会指到下一个任务。
+   *
+   *  P0-4 A-1：匹配只扫待匹配集合 this.unmatched（task-start 加入、release
+   *  完成移除、cleanup 同步清理），不再全量遍历 this.tasks。 */
+  getMostRecentActiveTask(ts: number | null): MemoryTask | null {
+    const windowMs = 120_000 // 2 minutes
+    let mostRecent: MemoryTask | null = null
+    for (const taskId of this.unmatched) {
+      const task = this.tasks.get(taskId)
+      if (task === undefined) { this.unmatched.delete(taskId); continue }
+      // 基线忠实迁移：JS 的 null 在比较中强制转 0（null < X → 0 < X），
+      // TS strict 需显式 ?? 0 保持同一运行时行为（startTs/ts 均可为 null）。
+      if ((task.startTs ?? 0) < (ts ?? 0) - windowMs) continue
+      if (mostRecent === null || (task.startTs ?? 0) > (mostRecent.startTs ?? 0)) mostRecent = task
+    }
+    return mostRecent
+  }
+
+  /** Check if any task is still running. */
+  checkBusy(): void {
+    this.busy = [...this.tasks.values()].some(t => t.status === 'running')
+  }
+
+  /**
+   * 2026-12-16：一条 GPU 采样落库（GpuFollower.onSample 回调）。
+   * fire-and-forget：落库失败只打日志不阻断采集（与 persistTask/raw 同口径）。
+   * 内存镜像 latest 由 GpuFollower 自己维护（路由即时读），这里只写表。
+   */
+  persistGpuSample(sample: GpuSample): void {
+    if (this.disposed) return
+    try {
+      insertGpuSample(this.db, sample)
+    } catch (error) {
+      console.error('ollama-monitor: gpu sample persist failed:', error instanceof Error ? error.message : String(error))
+    }
+  }
+
+  /**
+   * P0-2: 扫描内存中卡死的 running 任务，置 stale。
+   * 判据：status === 'running' 且 now - lastEventTs > staleAfterMs（严格大于，
+   * SM-2d：恰好等于阈值时不置 stale）。
+   * 置 stale 后主动调一次 checkBusy（深度研究书 §6.1：修正意见书 §2.4"不动 busy"
+   * 与验收 2 的矛盾——不发 idle 场景下 busy 不能残留 true）。
+   * nowMs 可注入，便于测试（与 parseTimestamp(line, now) 手法一致）。
+   */
+  scanStale(nowMs: number = Date.now()): boolean {
+    let changed = false
+    for (const task of this.tasks.values()) {
+      if (task.status !== 'running') continue
+      if (nowMs - task.lastEventTs > this.staleAfterMs) {
+        task.status = 'stale'
+        // endTs = lastEventTs（最后可观测活动时间；真实结束时间不可知，意见书 §2.2）。
+        task.endTs = task.lastEventTs
+        changed = true
+        this.persistTask(task)
+      }
+    }
+    // 置 stale 后归位 busy（checkBusy 只认 running，自然把 busy 压回）。
+    if (changed) this.checkBusy()
+    return changed
+  }
+
+  /**
+   * P0-2 启动收口（方案 D，讨论书 §六定稿）：
+   * ① loadRecentTasks 后立即跑一次 scanStale（不等 1 分钟定时器），把加载进来的
+   *    脏行当场清掉；② SQLite 一次性收口窗口外脏行（只跑一次，不是每分钟）。
+   * 活的保留并复活 busy、脏的置 stale；不采用"不复活 busy"（讨论书 §3.2 风险 2）。
+   */
+  startupReconcile(nowMs: number = Date.now()): void {
+    // 内存通道：加载进来的 running 行按 lastEventTs 收口。
+    this.scanStale(nowMs)
+    // SQLite 通道：收口 loadRecentTasks 200 条窗口之外的历史脏行。
+    // NOT IN 防误杀"刚加载、还在跑、lastEventTs 还没刷新"的活任务（深度研究书修订 #2）。
+    // end_ts 用 start_ts 近似（真实结束时间不可知，意见书 §2.2 已声明语义）。
+    try {
+      const liveIds = [...this.tasks.values()]
+        .filter(t => t.status === 'running')
+        .map(t => t.taskId)
+      const cutoff = nowMs - this.staleAfterMs
+      const params = [nowMs, cutoff, ...liveIds]
+      const placeholders = liveIds.length > 0 ? liveIds.map(() => '?').join(',') : 'NULL'
+      const sql = liveIds.length > 0
+        ? `UPDATE tasks SET status='stale', end_ts=start_ts, updated_ts=? WHERE status='running' AND end_ts IS NULL AND start_ts < ? AND task_id NOT IN (${placeholders})`
+        : `UPDATE tasks SET status='stale', end_ts=start_ts, updated_ts=? WHERE status='running' AND end_ts IS NULL AND start_ts < ?`
+      const info = this.db.prepare(sql).run(...params)
+      if (info.changes > 0) console.log(`ollama-monitor: sqlite reconcile marked ${info.changes} stale task(s)`)
+    } catch (error) {
+      console.error('ollama-monitor: sqlite reconcile failed:', error instanceof Error ? error.message : String(error))
+    }
+    // 收口后归位 busy。
+    this.checkBusy()
+  }
+
+  /** Persist a task to SQLite. */
+  persistTask(task: MemoryTask): void {
+    if (this.disposed) return
+    try {
+      upsertTask(this.db, {
+        taskId: task.taskId,
+        startTs: task.startTs,
+        endTs: task.endTs,
+        status: task.status,
+        promptTokens: task.promptTokens,
+        cacheHit: task.cacheHit,
+        cacheNPast: task.cacheNPast,
+        cacheSource: task.cacheSource,
+        prefillMs: task.prefillMs,
+        prefillTokens: task.prefillTokens,
+        prefillMsPerToken: task.prefillMsPerToken,
+        prefillTokPerSec: task.prefillTokPerSec,
+        decodeMs: task.decodeMs,
+        decodeTokens: task.decodeTokens,
+        decodeMsPerToken: task.decodeMsPerToken,
+        decodeTokPerSec: task.decodeTokPerSec,
+        totalMs: task.totalMs,
+        totalTokens: task.totalTokens,
+        truncated: task.truncated,
+        releaseNTokens: task.releaseNTokens,
+        liveGen: task.liveGen,
+        liveTg: task.liveTg,
+        httpStatus: task.httpStatus,
+        httpSeconds: task.httpSeconds,
+        httpIp: task.httpIp,
+        httpMethod: task.httpMethod,
+        httpPath: task.httpPath,
+        httpLocal: task.httpLocal,
+        // P1-4（10-task A-3）：endpoint/model 写库（model 恒 null 占位）。
+        endpoint: task.endpoint,
+        model: task.model,
+        memoryMiB: task.memoryMiB,
+        memoryCheckpoints: task.memoryCheckpoints,
+        samplerParams: task.samplerParams,
+        checkpointCount: task.checkpointCount,
+        checkpointSizeMiB: task.checkpointSizeMiB,
+        graphsReused: task.graphsReused,
+        graphReallocsSame: task.graphReallocsSame,
+        graphReallocsChanged: task.graphReallocsChanged,
+        slotId: task.slotId,
+        nCtxSlot: task.nCtxSlot,
+        nKeep: task.nKeep,
+        initSamplerMs: task.initSamplerMs,
+        // P2-1（13-task A-3）：slot 三列落库（pending-slot 回填的结论字段；
+        // upsertTask COALESCE 语义——null 不覆盖已有值）。
+        slotReason: task.slotReason,
+        fSim: task.fSim,
+        fKeep: task.fKeep,
+        lastEventTs: task.lastEventTs,
+        createdTs: task.createdTs,
+      })
+    } catch (error) {
+      console.error('ollama-monitor: persist failed:', error instanceof Error ? error.message : String(error))
+    }
+  }
+
+  /** Route dispatch. */
+  handleRoute(req: import('node:http').IncomingMessage, res: import('node:http').ServerResponse): void {
+    dispatchRoute(req, res, {
+      db: this.db,
+      busy: this.busy,
+      retentionMs: this.retentionMs,
+      // P0-6 (05-task 执行书 A-6 / 拍板①): v1.0 Task 字段集 41 字段，补
+      // createdAt 映射（DB 列 created_ts 已存在，store.js v3）。v1 与旧路径
+      // 都补——《06》Task 对象是共用规格，「只增字段不算破坏」。
+      // model/endpoint 暂缺（P1-4 起返回），updated_ts 不映射（《06》只要求 createdAt）。
+      // P1-3（09-task A-4）：mergeLiveProgress 把内存 prefill 进度合并进 DB 行
+      // （running 任务才覆盖）；list 与 detail 共用此 rowToTask dep，口径一致。
+      rowToTask: (row) => this.mergeLiveProgress({ ...this.rowToTask(row), createdAt: row.created_ts }),
+      // P0-1 步骤 5：journal 状态快照挂 /tasks 与 /stats 响应。
+      // 函数引用（调用时求值，保证快照新鲜）；dispatchRoute 侧容忍缺省。
+      journal: () => this.journal.journalStateSnapshot(),
+      // 2026-12-16：GPU 采集快照挂 /gpu 响应（state + latest 镜像 + meta）。
+      // 函数引用（调用时求值）；latest/meta 是 Map，转数组给 JSON。
+      gpu: () => ({
+        state: this.gpu.state,
+        latest: [...this.gpu.latest.values()],
+        meta: [...this.gpu.meta.values()],
+      }),
+      // P2-2（14-task A-6 / 拍板 #2）：当前驻留快照——host 代理 ollama 官方
+      // GET /api/ps（一次调用、快照非时序、不存 metrics、不轮询时序）。
+      // ollama 不可达（非本机/服务停）→ { available: false } 不报错（执行书
+      // 步骤 6.3：卡片显示"驻留信息不可用"）。
+      ps: () => this.fetchPsSnapshot(),
+      // P2-5（16-task 执行书 A-1）：SSE 事件总线注入（/v1/events 路由）。
+      // 函数引用语义同 journal/gpu——dispatchRoute 侧容忍缺省（501）。
+      events: this.events,
+    })
+  }
+
+  /**
+   * P2-2（14-task A-6 / 拍板 #2）：ollama 官方 /api/ps 代理（同步包装）。
+   * 返回 { available, models }——ollama 不在本机跑/服务停/超时 → available:false。
+   * 字段透传 ollama 原样（name/size_vram/expires_at/context_length，官方 API
+   * 文档 docs.ollama.com/api/ps）；client 只读这四个字段。
+   */
+  async fetchPsSnapshot(): Promise<{ available: boolean; models: unknown[] }> {
+    try {
+      const ctrl = new AbortController()
+      const timer = setTimeout(() => ctrl.abort(), 3000)
+      try {
+        const res = await fetch('http://127.0.0.1:11434/api/ps', { signal: ctrl.signal })
+        if (!res.ok) return { available: false, models: [] }
+        const body = await res.json() as { models?: unknown[] }
+        return { available: true, models: Array.isArray(body.models) ? body.models : [] }
+      } finally {
+        clearTimeout(timer)
+      }
+    } catch {
+      return { available: false, models: [] }
+    }
+  }
+
+  // ===== journal 委托入口（02-task P0-1 测试注入点保留；JR 测试迁移零改写）=====
+  // 字段/方法全部转发到 this.journal（JournalFollower），service 不重复持有状态。
+
+  /** P0-1：spawn 工厂注入点（测试用：service.spawnJournal = fakeSpawn）。 */
+  get spawnJournal(): JournalFollower['spawnJournal'] { return this.journal.spawnJournal }
+  set spawnJournal(fn: JournalFollower['spawnJournal']) { this.journal.spawnJournal = fn }
+
+  /** P0-1：本次 spawn 的时刻（测试可注入伪造，JR-1 防风暴调和）。 */
+  get journalSpawnedAt(): number | null { return this.journal.journalSpawnedAt }
+  set journalSpawnedAt(ts: number | null) { this.journal.journalSpawnedAt = ts }
+
+  /** journal 跟随进程（测试读 journalProc.emit 模拟 close/error）。 */
+  get journalProc(): JournalFollower['proc'] { return this.journal.proc }
+
+  /** P0-1：journal 状态快照（测试直接读字段断言）。 */
+  get journalState(): JournalFollower['state'] { return this.journal.state }
+
+  /** P0-1：启动 journal 跟随（Service.init 调用；测试显式调用）。 */
+  startJournal(): void { this.journal.startJournal(this.bootTs) }
+
+  /** P0-1：停止 journal 跟随（cleanup effect 调用；测试收口）。 */
+  stopJournal(): void { this.journal.stopJournal() }
+
+  /** P0-1：重连成功结算（幂等；测试等价直接调用验证）。 */
+  markJournalRecovered(): void { this.journal.markJournalRecovered() }
+
+  /** P0-1 步骤 5：journal 状态快照（挂 /tasks 与 /stats 响应）。 */
+  journalStateSnapshot(): JournalSnapshot { return this.journal.journalStateSnapshot() }
+}
+
+export { dispatchRoute } from './routes.ts'
+export type { JournalSnapshot }
