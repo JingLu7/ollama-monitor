@@ -796,7 +796,8 @@ export function deleteOldTasks(db: DatabaseSync, cutoffTs: number): number {
 
 /**
  * P1-6（12-task A-2，执行书 §二 A-2 / 讨论书三.1 选项 A / 深度研究书 §2.3
- * 候选 C）：task_raw **按行 ts 独立清理，只对已结束任务生效**。
+ * 候选 C）：task_raw **按行删除已过期且没有关联未结束任务的原始日志，包括
+ * 父任务已删除的孤儿行**。
  * issue #1 修正孤儿行盲区：判据从"父任务存在且已结束"改为"ts 过期 且 不存在
  * 关联的未结束任务"（NOT EXISTS）——父任务行已删的孤儿行也能被清掉。
  *

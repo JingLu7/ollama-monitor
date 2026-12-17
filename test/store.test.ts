@@ -272,7 +272,7 @@ describe('P1-6 验收 1：v3 旧库升 v4 → metrics 表 + 两条索引、旧�
   })
 })
 
-describe('P1-6 验收 2a/2b：tasks 按 taskCutoff 删、task_raw 按行 ts 只对已结束任务删', () => {
+describe('P1-6 验收 2a/2b：tasks 按 taskCutoff 删、task_raw 按行删除已过期且无关联未结束任务的原始日志（含孤儿行）', () => {
   it('已结束任务过期 raw 被删；running 任务 raw 不动；未过期 raw 不动', () => {
     const db = freshDb('p16-raw.sqlite')
     const base = Date.now() - 10 * 60 * 1000 // 10 分钟前

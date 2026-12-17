@@ -260,7 +260,8 @@ export class OllamaMonitor extends Service {
     this.cordisCtx.effect(() => () => { this.gpu.stop() }, 'ollama-monitor.gpu-cleanup')
     // Periodic cleanup of old data.
     // P1-6（12-task A-2）：清理分表化——tasks 按 taskRetentionMs、task_raw 按
-    // 行 ts（rawRetentionMs、只对已结束任务）、gpu_samples 随 raw 层、metrics
+    // 行 ts（rawRetentionMs、按行删除已过期且没有关联未结束任务的原始日志，
+    // 包括父任务已删除的孤儿行）、gpu_samples 随 raw 层、metrics
     // 永久保留不碰。store 只管 DB、这里只管编排（为 P1-1 留接缝）。
     // issue #1：deleteOldRaw 判据改 NOT EXISTS 未结束父任务，孤儿行可清。
     this.cleanupTimer = setInterval(() => {
