@@ -780,9 +780,10 @@ export function queryCacheSaveStats(
  * Delete tasks older than cutoff. Returns count of deleted tasks.
  *
  * P1-6（12-task A-2）语义收窄：**只删 tasks 行，不再级联删 task_raw**。
- * task_raw 改由 deleteOldRaw 按行 ts 独立清理（只对已结束任务生效）——
- * 若继续级联，任务按 taskRetentionDays 删时 raw 一起走，rawRetentionDays
- * 形同虚设（意见书 §三.2 坑 A）。running 任务（end_ts NULL）永不清理。
+ * task_raw 改由 deleteOldRaw 按行 ts 独立清理（过期且无未结束父任务的行才删，
+ * issue #1 后含任务行已删的孤儿行）——若继续级联，任务按 taskRetentionDays
+ * 删时 raw 一起走，rawRetentionDays 形同虚设（意见书 §三.2 坑 A）。
+ * running 任务（end_ts NULL）永不清理。
  */
 export function deleteOldTasks(db: DatabaseSync, cutoffTs: number): number {
   const old = db.prepare('SELECT task_id FROM tasks WHERE end_ts IS NOT NULL AND end_ts < ?').all(cutoffTs) as { task_id: number }[]
@@ -796,12 +797,16 @@ export function deleteOldTasks(db: DatabaseSync, cutoffTs: number): number {
 /**
  * P1-6（12-task A-2，执行书 §二 A-2 / 讨论书三.1 选项 A / 深度研究书 §2.3
  * 候选 C）：task_raw **按行 ts 独立清理，只对已结束任务生效**。
+ * issue #1 修正孤儿行盲区：判据从"父任务存在且已结束"改为"ts 过期 且 不存在
+ * 关联的未结束任务"（NOT EXISTS）——父任务行已删的孤儿行也能被清掉。
  *
  * - 按行 ts：raw 行独立过期（rawRetentionDays 真正生效），不跟随任务删除。
- * - 只对已结束任务（end_ts IS NOT NULL）：running 悬挂任务的 raw 行不动，
+ * - 未结束保护（NOT EXISTS 未结束父任务）：running 悬挂任务的 raw 行不动，
  *   等 P0-2 收口脏 running 后再进轨道——不制造"任务在、原始行先没了"的新
  *   半截数据（生产库实测 1 条卡死 47.8h 脏 running 行 202041 + 17 行 raw，
- *   若不限定已结束任务，其 raw 会先于任务消失）。
+ *   若不限定未结束保护，其 raw 会先于任务消失）。父任务行已删（孤儿行）
+ *   等价于"没有未结束父任务"，行 ts 过期即删（issue #1 前 deleteOldTasks
+ *   删任务行后，其 raw 行永远匹配不到、变孤儿占磁盘）。
  * - 配合 A-1 的 idx_task_raw_ts (ts) 索引（深度研究书 §四：无索引全表扫
  *   ~105ms/次、加索引空删 ~0.03ms）。
  * - 固有代价（讨论书 §二.2）："任务在、raw 行先过期"是按行 ts 清理的常态，
@@ -814,7 +819,9 @@ export function deleteOldRaw(db: DatabaseSync, rawCutoffTs: number): number {
   const info = db.prepare(`
     DELETE FROM task_raw
     WHERE ts < ?
-      AND task_id IN (SELECT task_id FROM tasks WHERE end_ts IS NOT NULL)
+      AND NOT EXISTS (
+        SELECT 1 FROM tasks t WHERE t.task_id = task_raw.task_id AND t.end_ts IS NULL
+      )
   `).run(rawCutoffTs)
   return Number(info.changes)
 }
