@@ -196,9 +196,9 @@ export class OllamaMonitor extends Service {
     this.taskRetentionMs = retention.taskRetentionDays * 24 * 60 * 60 * 1000
     this.rawRetentionMs = retention.rawRetentionDays * 24 * 60 * 60 * 1000
     // 兼容字段：stats 窗口（RouteDeps.retentionMs）取任务层（taskRetentionMs）。
-    // computeStats 的 cutoff 走 end_ts，是任务层口径；UI"最近 7 天"标题是固定
-    // 文案、按 days 数组实际行数渲染，默认 30 天保留下 days 最多 30 行，无行为
-    // 回归（执行书 §二 A-3「computeStats 的 retentionMs 调用点随口径改」）。
+    // computeStats 的 cutoff 走 end_ts，是任务层口径；API 按 issue #6 保留
+    // 完整保留期数据（/stats 的 days 不按面板「最近 7 天」卡截断），面板侧
+    // 按今天及前 6 个自然日过滤（src/client/format.ts inRecentDays）。
     this.retentionMs = this.taskRetentionMs
     // 旧键 deprecation：启动时打一次（配置解析层，不在每小时清理里刷——
     // 深度研究书 §六.3）。cordis Config 变化时重建 Service 实例，构造即"启动"。
