@@ -136,12 +136,6 @@ export class OllamaMonitor extends Service {
   private cordisCtx: Context
   /** Current task receiving sampler-params lines (no taskId on those lines). */
   currentTaskId: number | null = null
-  /**
-   * P0-4 A-2：本行原始日志的归属覆盖。GIN/prompt-mem 匹配成功时置为匹配
-   * 到的 taskId（processLine 末尾统一消费并复位）；其余行为 null（按
-   * currentTaskId 落）。匹配不到时保持 null → 无主行诚实丢弃，不落错任务。
-   */
-  rawLineTaskId: number | null = null
   /** Disposed flag. */
   disposed = false
   /**
@@ -590,17 +584,29 @@ export class OllamaMonitor extends Service {
     // 无历史价值；进度只存内存，由路由层 mergeLiveProgress 合并给前端。
     const skipPersist = event.kind === 'prompt-progress'
     if (task !== null && !skipPersist) this.persistTask(task)
-    // P0-4 A-2：原始行归属 = 匹配结果 ?? currentTaskId；匹配不到则不落
-    // 原始行（无主行诚实丢弃，比落错好，执行书 §二 A-2）。非 GIN/prompt-mem
-    // 行（sampler 参数行等）仍按 currentTaskId 落。
+    // 原始行归属（issue #11，三级优先）：
+    // ① 显式 ID 行（event.taskId 非 null，如 task-start/release/eval/total）：
+    //    直落 event.taskId。release 行自带 `task N`，而 release 完成即清
+    //    currentTaskId（P0-4 A-1，防后续无主行落错任务）——若沿用旧链
+    //    「匹配 ?? currentTaskId」，release 行会因 currentTaskId 已清而变无主、
+    //    被丢弃，详情缺结束证据。event.taskId 是本行自带的权威归属，优先。
+    // ② 匹配成功的上下文行（GIN/prompt-mem，taskId 恒 null）：落匹配任务
+    //    result.rawLineTaskId（P0-4 A-2）。
+    // ③ 其余上下文行（sampler 参数行、GET 等：无显式 ID 且未匹配）：回退
+    //    currentTaskId；为 null 则无主、诚实丢弃（不落错任务，执行书 §二 A-2）。
+    // ①②互斥：带 taskId 的行不会进 GIN/prompt-mem 匹配分支，result.rawLineTaskId
+    // 恒 null，两级不会同时命中。
     // P1-3：prompt-progress 同样跳过 raw（skipPersist 复用，两处都跳过）。
-    const rawTaskId = result.rawLineTaskId !== null ? result.rawLineTaskId : this.currentTaskId
+    const rawTaskId = event.taskId !== null
+      ? event.taskId
+      : result.rawLineTaskId !== null
+        ? result.rawLineTaskId
+        : this.currentTaskId
     if (rawTaskId !== null && !skipPersist) {
       try { insertRawLine(this.db, rawTaskId, event.ts, line) } catch (error) {
         console.error('ollama-monitor: insertRawLine failed:', error instanceof Error ? error.message : String(error))
       }
     }
-    this.rawLineTaskId = null
 
     // P1-5（11-task 阶段 1.2，《06》四）：事件到达即写 anomalies（三类）。
     // 写入时机=事件到达即写（each event → one insert），不做批处理、不做

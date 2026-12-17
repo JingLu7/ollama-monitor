@@ -262,23 +262,24 @@ describe('SM-2e 存量回归', () => {
 })
 
 describe('SM-2f stale 到期清理', () => {
-  it('P1-6 分表清理：task_raw 由 deleteOldRaw 按行 ts 独立清（只对已结束任务）、tasks 由 deleteOldTasks 删', () => {
+  it('P1-6 分表清理：task_raw 由 deleteOldRaw 按行 ts 独立清、tasks 由 deleteOldTasks 删；清理顺序不影响正确性', () => {
     const s = fresh('sm2f.sqlite')
     feed(s, 700, 'task-start', T0)
     feed(s, 700, 'release', T0 + 5 * MIN) // completed 有 end_ts
     feed(s, 701, 'task-start', T0)
     s.scanStale(T0 + 31 * MIN) // 701 → stale，endTs=T0（stale 有 end_ts，算已结束）
     expect(s.tasks.get(701)!.status).toBe('stale')
-    // processLine 落 raw：700 task-start 一行；700 release 行因 P0-4 止血批
-    // release 后清 currentTaskId（防无主行落错任务）而不落；701 task-start 一行。
-    // 共 2 行 raw，ts 都在 T0（早于 cutoff=T0+20min）。
+    // processLine 落 raw：700 task-start 一行；700 release 一行（issue #11：
+    // release 行自带 task 700，显式 ID 归属直落，不再因 release 清
+    // currentTaskId 而被当无主行丢弃）；701 task-start 一行。
+    // 共 3 行 raw：700 两行 ts 在 T0/T0+5min，701 一行 ts 在 T0。
     const rawTotal = (s.db.prepare('SELECT COUNT(*) AS n FROM task_raw').get() as { n: number }).n
-    expect(rawTotal).toBe(2)
+    expect(rawTotal).toBe(3)
 
-    // P1-6：清理分表。raw 行 ts 都早于 cutoff=T0+20min → 全过期；
-    // 700 completed、701 stale（有 end_ts）都算已结束 → 2 行 raw 全删。
+    // P1-6：清理分表。cutoff=T0+20min：700 release 行 ts=T0+5min 也早于 cutoff，
+    // 三行全过期；700 completed、701 stale（都有 end_ts，无未结束父任务）→ 3 行全删。
     const rawDeleted = deleteOldRaw(s.db, T0 + 20 * MIN)
-    expect(rawDeleted).toBe(2)
+    expect(rawDeleted).toBe(3)
     expect((s.db.prepare('SELECT COUNT(*) AS n FROM task_raw').get() as { n: number }).n).toBe(0)
     // tasks 清理（700 end_ts=T0+5min、701 end_ts=T0，都早于 cutoff）。
     const deleted = deleteOldTasks(s.db, T0 + 20 * MIN)

@@ -95,8 +95,17 @@ function taskStartLine(taskId: number, ts: number): string {
   return hostLine(ts, `slot launch_slot_: id  0 | task ${taskId} | processing task, is_child = 0`)
 }
 
-function releaseLine(taskId: number, ts: number, nTokens = 1000): string {
-  return hostLine(ts, `slot      release: id  0 | task ${taskId} | stop processing: n_tokens = ${nTokens}, truncated = 0`)
+function releaseLine(taskId: number, ts: number, nTokens = 1000, truncated = 0): string {
+  return hostLine(ts, `slot      release: id  0 | task ${taskId} | stop processing: n_tokens = ${nTokens}, truncated = ${truncated}`)
+}
+
+// 显式 ID 的计时行（真实 journal 形态；parser: `slot print_timing: ... | task N | ...`）。
+function evalLine(taskId: number, ts: number): string {
+  return hostLine(ts, `slot print_timing: id  0 | task ${taskId} | eval time =     800.00 ms /  100 tokens (    8.00 ms per token,   125.00 tokens per second)`)
+}
+
+function totalLine(taskId: number, ts: number, ms: number, tokens: number): string {
+  return hostLine(ts, `slot print_timing: id  0 | task ${taskId} | total time =   ${ms.toFixed(2)} ms /  ${tokens} tokens`)
 }
 
 function ginLine(ts: number, status: number, dur: string, ip: string, method: string, path: string): string {
@@ -267,6 +276,111 @@ describe('AT-6 单任务回归', () => {
     expect(raw.some(r => r.line.includes('prompt 0x3e1fea90'))).toBe(true)
     // memoryMiB 挂上（prompt-mem 匹配）。
     expect(task.memoryMiB).toBe(320.89)
+  })
+})
+
+// ---- issue #11：release 行落 task_raw（结束证据）----
+// 根因：release 行自带 task N，但 P0-4 A-1 在 release 完成时清 currentTaskId，
+// 旧归属链「匹配 ?? currentTaskId」把 release 行当无主行丢弃 → 详情缺结束证据。
+// 修复：归属三级优先——显式 ID 行（event.taskId）→ 匹配 ID（GIN/prompt-mem）→
+// currentTaskId 回退（仅上下文行）。
+
+describe('AT-8 release 行落 task_raw（issue #11 最小复现）', () => {
+  it('taskStart(7,t)+release(7,t+180000,123)：开始与结束两行都可见、ts 正确', () => {
+    const s = fresh('at8.sqlite')
+    const startLine = taskStartLine(7, T0)
+    const relLine = releaseLine(7, T0 + 180_000, 123)
+    feed(s, startLine)
+    feed(s, relLine)
+    const task = s.tasks.get(7)!
+    expect(task.status).toBe('completed')
+    expect(task.releaseNTokens).toBe(123)
+    // 结束证据：开始行 + release 行都在 task_raw（issue 验收 1：两行都可见）。
+    const raw = getRawLines(s.db, 7)
+    expect(raw.length).toBe(2)
+    expect(raw[0]!.ts).toBe(T0)
+    expect(raw[0]!.line).toBe(startLine)
+    expect(raw[1]!.ts).toBe(T0 + 180_000)
+    expect(raw[1]!.line).toBe(relLine)
+  })
+})
+
+describe('AT-9 截断 release 落 task_raw（issue #11 验收）', () => {
+  it('truncated=1 的 release 行照落、任务字段照常', () => {
+    const s = fresh('at9.sqlite')
+    const relLine = releaseLine(106, T0 + 90_000, 500, 1)
+    feed(s, taskStartLine(106, T0))
+    feed(s, relLine)
+    const task = s.tasks.get(106)!
+    expect(task.truncated).toBe(true)
+    const raw = getRawLines(s.db, 106)
+    expect(raw.some(r => r.line === relLine && r.ts === T0 + 90_000)).toBe(true)
+  })
+})
+
+describe('AT-10 交错任务 release 各归各（issue #11 验收）', () => {
+  it('A/B 交错 + release 后到：显式 ID 行按自带 taskId 落，不串任务', () => {
+    const s = fresh('at10.sqlite')
+    // A 先开始后结束；B 后开始；B 的 release 最后到（journal 乱序形态）。
+    const aStart = taskStartLine(9001, T0)
+    const aRel = releaseLine(9001, T0 + 5 * 1000, 1200)
+    const bStart = taskStartLine(9002, T0 + 6 * 1000)
+    const bRel = releaseLine(9002, T0 + 9 * 1000, 3400)
+    feed(s, aStart)
+    feed(s, bStart)
+    feed(s, aRel)
+    feed(s, bRel)
+    expect(s.tasks.get(9001)!.status).toBe('completed')
+    expect(s.tasks.get(9002)!.status).toBe('completed')
+    // A 的 raw 只有 A 的两行；B 的 raw 只有 B 的两行（release 各归各）。
+    const rawA = getRawLines(s.db, 9001)
+    const rawB = getRawLines(s.db, 9002)
+    expect(rawA.map(r => r.line)).toEqual([aStart, aRel])
+    expect(rawB.map(r => r.line)).toEqual([bStart, bRel])
+  })
+})
+
+describe('AT-11 迟到 release 落 task_raw（issue #11 验收）', () => {
+  it('stale 后补拉回放的 release 行照落对应任务（幽灵行补全）', () => {
+    const s = fresh('at11.sqlite')
+    feed(s, taskStartLine(201, T0))
+    s.scanStale(T0 + 31 * 60_000) // 201 → stale（30min 阈值，scanStale 注入 now）
+    expect(s.tasks.get(201)!.status).toBe('stale')
+    // 迟到 release（P0-1 补拉回放路径）：stale 终态守卫不翻转 status，
+    // 但字段补全 + 原始行照落（issue #11：结束证据不因迟到而丢）。
+    const lateRel = releaseLine(201, T0 + 40 * 60_000, 777)
+    feed(s, lateRel)
+    const task = s.tasks.get(201)!
+    expect(task.status).toBe('stale') // 终态守卫
+    expect(task.releaseNTokens).toBe(777)
+    const raw = getRawLines(s.db, 201)
+    expect(raw.some(r => r.line === lateRel && r.ts === T0 + 40 * 60_000)).toBe(true)
+  })
+})
+
+describe('AT-12 release 后无主行不落已完成任务（issue #11 回归护栏）', () => {
+  it('release 清 currentTaskId 行为保持：后续无主参数行不挂到已完成任务', () => {
+    const s = fresh('at12.sqlite')
+    feed(s, taskStartLine(301, T0))
+    const relLine = releaseLine(301, T0 + 5 * 1000)
+    feed(s, relLine)
+    expect(s.currentTaskId).toBe(null)
+    // release 后到达的无主行（sampler 参数行，taskId=null）：仍诚实丢弃。
+    feed(s, samplerParamsLine(T0 + 6 * 1000, 'repeat_last_n = 64, repeat_penalty = 1.000'))
+    const raw = getRawLines(s.db, 301)
+    expect(raw.map(r => r.line)).toEqual([
+      hostLine(T0, 'slot launch_slot_: id  0 | task 301 | processing task, is_child = 0'),
+      relLine,
+    ])
+    // 显式 ID 行在 release 之后到达（同任务迟到计时行）：仍按自带 ID 落。
+    const evalL = evalLine(301, T0 + 7 * 1000)
+    feed(s, evalL)
+    const raw2 = getRawLines(s.db, 301)
+    expect(raw2.some(r => r.line === evalL)).toBe(true)
+    // total 行同理（显式 ID 优先于一切回退）。
+    const totL = totalLine(301, T0 + 8 * 1000, 800, 100)
+    feed(s, totL)
+    expect(getRawLines(s.db, 301).some(r => r.line === totL)).toBe(true)
   })
 })
 
