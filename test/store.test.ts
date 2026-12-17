@@ -272,7 +272,7 @@ describe('P1-6 验收 1：v3 旧库升 v4 → metrics 表 + 两条索引、旧�
   })
 })
 
-describe('P1-6 验收 2a/2b：tasks 按 taskCutoff 删、task_raw 按行 ts 只对已结束任务删', () => {
+describe('P1-6 验收 2a/2b：tasks 按 taskCutoff 删、task_raw 按行删除已过期且无关联未结束任务的原始日志（含孤儿行）', () => {
   it('已结束任务过期 raw 被删；running 任务 raw 不动；未过期 raw 不动', () => {
     const db = freshDb('p16-raw.sqlite')
     const base = Date.now() - 10 * 60 * 1000 // 10 分钟前
@@ -371,11 +371,134 @@ describe('P1-6 验收 6：task_raw 清理索引收益（idx_task_raw_ts）', () 
     //    2 万行 ~5ms/小时一次可接受（执行书 §五.3 已评估）；生产 46 万行外推
     //    ~105ms/小时，仍在每小时定时器预算内。
     db.exec('CREATE INDEX IF NOT EXISTS idx_task_raw_ts ON task_raw (ts)')
+    // issue #1 后 deleteOldRaw 实际形态：NOT EXISTS 未结束父任务（含孤儿行）。
     const subqueryMs = timeMin(() => {
-      const info = db.prepare('DELETE FROM task_raw WHERE ts < ? AND task_id IN (SELECT task_id FROM tasks WHERE end_ts IS NOT NULL)').run(base - 3_600_000)
+      const info = db.prepare('DELETE FROM task_raw WHERE ts < ? AND NOT EXISTS (SELECT 1 FROM tasks t WHERE t.task_id = task_raw.task_id AND t.end_ts IS NULL)').run(base - 3_600_000)
       expect(Number(info.changes)).toBe(0)
     })
-    expect(subqueryMs).toBeLessThan(50) // 2 万行子查询写法 <50ms（实测 ~5ms）
+    expect(subqueryMs).toBeLessThan(50) // 2 万行 NOT EXISTS 写法 <50ms
+    db.close()
+  })
+})
+
+// ===== issue #1：deleteOldRaw 孤儿行清理（NOT EXISTS 未结束父任务）=====
+// 旧实现 task_id IN (SELECT ... WHERE end_ts IS NOT NULL) 只匹配父任务行还在
+// 的 raw 行；deleteOldTasks 删任务后其 raw 行永远匹配不到、变孤儿占磁盘。
+// 新判据：ts 过期 且 NOT EXISTS 未结束父任务——孤儿行（父行已删）等价于
+// "没有未结束父任务"，过期即删；running 父任务（end_ts NULL）仍受保护。
+describe('issue-1 deleteOldRaw 孤儿行清理', () => {
+  const rawCount = (db: DatabaseSync): number => (db.prepare('SELECT COUNT(*) AS n FROM task_raw').get() as { n: number }).n
+  const countFor = (db: DatabaseSync, taskId: number): number => (db.prepare('SELECT COUNT(*) AS n FROM task_raw WHERE task_id = ?').get(taskId) as { n: number }).n
+
+  it('最小复现（issue 原文）：任务先删后，过期孤儿 raw 由下一次清理删掉（最后一次 1 行、再清 0）', () => {
+    const db = openDatabase(':memory:')
+    // 按 issue 复现：taskId=1、startTs=1、endTs=2 的 completed 任务 + ts=1 的 raw。
+    db.prepare(`INSERT INTO tasks (task_id, start_ts, end_ts, status, created_ts, updated_ts) VALUES (1, 1, 2, 'completed', 1, 1)`).run()
+    insertRawLine(db, 1, 1, 'line')
+    expect(deleteOldRaw(db, 0)).toBe(0)      // 未过期（ts=1 >= cutoff=0）
+    expect(deleteOldTasks(db, 3)).toBe(1)    // 任务过期被删
+    expect(deleteOldRaw(db, 4)).toBe(1)      // 孤儿行过期 → 删掉（旧实现此处返回 0）
+    expect(rawCount(db)).toBe(0)             // issue 验收：最后一次应删除 1 行
+    expect(deleteOldRaw(db, 4)).toBe(0)      // 重复清理：再清为 0
+    expect(rawCount(db)).toBe(0)
+    db.close()
+  })
+
+  it('两种保留期相等：任务删后孤儿行同轮 raw 清理即可删（deleteOldRaw 先行 + 下一轮兜底都覆盖）', () => {
+    const db = freshDb('i1-equal.sqlite')
+    const base = Date.now() - 10 * 60 * 1000
+    // 任务与 raw 同 ts（保留期相等的退化形态：end_ts = raw ts）。
+    seedCompleted(db, 1, base, base)
+    insertRawLine(db, 1, base, 'line')
+    // cleanupTimer 同序：deleteOldRaw 先于 deleteOldTasks——cutoff 同值。
+    expect(deleteOldRaw(db, base + 1)).toBe(1) // 父任务还在、已结束、行过期 → 删
+    expect(deleteOldTasks(db, base + 1)).toBe(1)
+    expect(rawCount(db)).toBe(0)
+    // 若顺序反过来（任务先删）：孤儿行由下一次 deleteOldRaw 兜底删掉。
+    seedCompleted(db, 2, base, base)
+    insertRawLine(db, 2, base, 'line2')
+    expect(deleteOldTasks(db, base + 1)).toBe(1)
+    expect(rawCount(db)).toBe(1)               // 任务已删、孤儿还在（本轮 raw 清理已跑过）
+    expect(deleteOldRaw(db, base + 1)).toBe(1) // 下一轮兜底：孤儿过期即删
+    expect(rawCount(db)).toBe(0)
+    db.close()
+  })
+
+  it('raw 保留期更短（默认 7 天 < 任务 30 天）：父任务还在时孤儿不存在，过期 raw 照常删', () => {
+    const db = freshDb('i1-rawshort.sqlite')
+    const base = Date.now() - 10 * 60 * 1000
+    // raw 行 8 天前（超 rawRetention 7 天）、任务 6 天前结束（未超 taskRetention 30 天）。
+    seedCompleted(db, 1, base - 8 * 24 * 3600_000, base - 6 * 24 * 3600_000)
+    insertRawLine(db, 1, base - 8 * 24 * 3600_000, 'old raw')
+    // raw cutoff = 7 天前：raw 行过期、任务行还在（未过期）→ 删 raw、留任务。
+    expect(deleteOldRaw(db, base - 7 * 24 * 3600_000)).toBe(1)
+    expect(getTask(db, 1)).not.toBeNull()
+    expect(rawCount(db)).toBe(0)
+    // 任务后续过期删除（cutoff 取 base，模拟保留期已走完：end_ts=6 天前早于它）
+    // → 无孤儿（raw 已清）。
+    expect(deleteOldTasks(db, base)).toBe(1)
+    expect(rawCount(db)).toBe(0)
+    db.close()
+  })
+
+  it('无父行（历史遗留孤儿）：过期即删、未过期不动', () => {
+    const db = freshDb('i1-noparent.sqlite')
+    const base = Date.now() - 10 * 60 * 1000
+    insertRawLine(db, 900, base - 1000, 'orphan old')   // 无父行、过期
+    insertRawLine(db, 901, base + 1000, 'orphan fresh') // 无父行、未过期
+    expect(deleteOldRaw(db, base)).toBe(1)
+    expect(countFor(db, 900)).toBe(0)
+    expect(countFor(db, 901)).toBe(1) // 未过期不动（后续过期了再删）
+    expect(deleteOldRaw(db, base + 2000)).toBe(1)
+    expect(countFor(db, 901)).toBe(0)
+    db.close()
+  })
+
+  it('运行中任务的 raw 不受影响（含孤儿判据下仍受保护）', () => {
+    const db = freshDb('i1-running.sqlite')
+    const base = Date.now() - 10 * 60 * 1000
+    upsertTask(db, { taskId: 2, startTs: base - 100_000, status: 'running', createdTs: base - 100_000 })
+    insertRawLine(db, 2, base - 95_000, 'running old line')
+    // raw 行过期，但父任务 running（end_ts NULL）→ NOT EXISTS 不成立、不删。
+    expect(deleteOldRaw(db, base - 92_000)).toBe(0)
+    expect(countFor(db, 2)).toBe(1)
+    // 任务收口为已结束（stale 收口同路径：end_ts 非空）后，过期 raw 才删。
+    upsertTask(db, { taskId: 2, startTs: base - 100_000, endTs: base - 50_000, status: 'stale', createdTs: base - 100_000 })
+    expect(deleteOldRaw(db, base - 92_000)).toBe(1)
+    expect(countFor(db, 2)).toBe(0)
+    db.close()
+  })
+
+  it('恰好等于截止值不删（ts < cutoff 严格小于，与 deleteOldTasks 同口径）', () => {
+    const db = freshDb('i1-boundary.sqlite')
+    const base = Date.now() - 10 * 60 * 1000
+    seedCompleted(db, 1, base, base + 1000)
+    insertRawLine(db, 1, base, 'at cutoff')      // ts == cutoff → 不删
+    insertRawLine(db, 1, base - 1, 'below cutoff') // ts < cutoff → 删
+    expect(deleteOldRaw(db, base)).toBe(1)
+    expect(countFor(db, 1)).toBe(1)
+    expect(getRawLines(db, 1).map(r => r.line)).toEqual(['at cutoff'])
+    db.close()
+  })
+
+  it('重复清理幂等：同一截止值连跑多次，第二次起为 0', () => {
+    const db = freshDb('i1-repeat.sqlite')
+    const base = Date.now() - 10 * 60 * 1000
+    seedCompleted(db, 1, base, base + 1000)
+    insertRawLine(db, 1, base - 5000, 'a')
+    insertRawLine(db, 1, base - 4000, 'b')
+    expect(deleteOldRaw(db, base)).toBe(2)
+    expect(deleteOldRaw(db, base)).toBe(0)
+    expect(deleteOldRaw(db, base)).toBe(0)
+    // 任务删除后孤儿重复清理同样幂等（任务过期判据：end_ts < cutoff）。
+    expect(deleteOldTasks(db, base + 2000)).toBe(1) // 任务 1（end_ts=base+1000）过期被删
+    seedCompleted(db, 2, base, base + 1000)
+    insertRawLine(db, 2, base + 500, 'c')
+    expect(deleteOldTasks(db, base + 2000)).toBe(1) // 任务 2 也删 → c 成孤儿
+    expect(deleteOldRaw(db, base)).toBe(0)          // 孤儿行未过期（base+500 >= base），无可删
+    expect(deleteOldRaw(db, base + 600)).toBe(1)    // 孤儿行过期 → 兜底删掉
+    expect(deleteOldRaw(db, base + 600)).toBe(0)    // 重复清理幂等
+    expect(rawCount(db)).toBe(0)
     db.close()
   })
 })
