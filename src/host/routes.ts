@@ -7,7 +7,7 @@
  */
 import type { DatabaseSync } from 'node:sqlite'
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import { countTasks, getRawLines, getTask, queryTasks, queryAnomalies, countAnomalies, ANOMALY_TASK_ID_UNATTRIBUTED, queryGpuSamples, queryMetrics, queryCachePoolPeaks, queryCacheSaveStats } from '../store.ts'
+import { countTasks, getRawLines, getTask, queryTasks, queryAnomalies, countAnomalies, ANOMALY_TASK_ID_UNATTRIBUTED, queryGpuSamples, queryMetrics, queryCachePoolPeaks, queryCacheSaveStats, getCurrentTaskInstance } from '../store.ts'
 import { computeStats, queryByEndpoint, querySlowTasks } from '../stats.ts'
 import type { TaskRow, AnomalyType } from '../types.ts'
 import { handleEventsRoute, type EventBus } from './events.ts'
@@ -452,9 +452,15 @@ export function dispatchRoute(req: IncomingMessage, res: ServerResponse, deps: R
     taskId = parseInt(idStr, 10)
     if (isNaN(taskId)) { notFound(versioned); return }
     try {
-      const row = getTask(db, taskId)
+      // issue #10（任务身份）：URL 里的 taskId 优先按**上游 id**解释（列表/
+      // anomaly 点击链路都是上游 id）——先取该上游 id 的当前实例（task_id
+      // 最大）；查不到再按**实例 id**直查（anomalies 表存实例 id，旧实例可能
+      // 已不是当前实例、或上游 id 已被新实例占用导致歧义时兜底）。两者都
+      // 查不到 → 404（与旧行为一致）。
+      let row = getCurrentTaskInstance(db, taskId)
+      if (row === null) row = getTask(db, taskId)
       if (row === null) { notFound(versioned); return }
-      const raw = getRawLines(db, taskId)
+      const raw = getRawLines(db, row.task_id)
       send({ task: rowToTask(row), raw: raw.map(r => ({ ts: r.ts, line: r.line })) })
     } catch (error) {
       sendError(500, { error: error instanceof Error ? error.message : String(error) })

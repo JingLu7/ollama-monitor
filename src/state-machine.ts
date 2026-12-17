@@ -41,6 +41,12 @@ export interface ApplyEventContext {
    * 缺省时 task-start 不回填，service 侧恒注入）。
    */
   getPendingSlot?(): PendingSlotDecision | null
+  /**
+   * issue #10（任务身份）：任务对象 → 内部实例 id（raw/anomaly 按实例关联）。
+   * service 侧注入（t.taskInstanceId ?? t.taskId）；缺省（测试注入点）回退
+   * t.taskId。GIN/prompt-mem 匹配到的任务原始行与异常按此落库。
+   */
+  rawTaskIdOf?(task: MemoryTask): number
 }
 
 /** applyEvent 纯输出：host 侧消费（rawLineTaskId 归属 + 是否需 persist）。 */
@@ -254,7 +260,8 @@ export function applyEvent(task: MemoryTask | null, event: TaskEvent, ctx: Apply
           ctx.persistTask(target)
           // P0-4 A-2：匹配成功的原始行按匹配结果落 task_raw（不再按
           // currentTaskId）——详情页回放完整，且并发下不串（执行书 §二 A-2）。
-          result.rawLineTaskId = target.taskId
+          // issue #10：raw 按**实例 id**关联（ctx.rawTaskIdOf；缺省回退 taskId）。
+          result.rawLineTaskId = ctx.rawTaskIdOf ? ctx.rawTaskIdOf(target) : target.taskId
           result.persist = true
         }
       }
@@ -271,7 +278,8 @@ export function applyEvent(task: MemoryTask | null, event: TaskEvent, ctx: Apply
           ctx.persistTask(target)
           result.persist = true
         }
-        result.rawLineTaskId = target.taskId
+        // issue #10：raw 按实例 id 关联（同 gin 分支）。
+        result.rawLineTaskId = ctx.rawTaskIdOf ? ctx.rawTaskIdOf(target) : target.taskId
       }
       break
     }
