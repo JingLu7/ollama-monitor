@@ -6,5 +6,9 @@ import { defineConfig } from 'vitest/config'
 export default defineConfig({
   test: {
     include: ['test/**/*.test.ts'],
+    // 测试用固定基准 T0（本地"今天 10 点"）构造 journal 行，行内时区硬编码 +0800
+    // （parser.js 正则要求）。CI 的 ubuntu runner 是 UTC，不固定时区会跨天归天错位
+    // （issue #3：全新检出 10 项失败）。固定 Asia/Shanghai 与真实 journal 一致。
+    env: { TZ: 'Asia/Shanghai' },
   },
 })
