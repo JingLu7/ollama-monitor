@@ -26,7 +26,8 @@
     "src/",
     "cordis.patch.yml",
     "locale/*.json",
-    "docs",
+    "docs/DETAIL.md",
+    "docs/spec/",
     "icon.svg"
   ],
   "dependencies": {
