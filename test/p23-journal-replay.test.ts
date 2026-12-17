@@ -9,29 +9,36 @@ import { parseLine } from '../src/parser.ts'
 import { CacheSaveTracker } from '../src/cache-save.ts'
 import { openDatabase, insertMetric, queryMetrics, queryCachePoolPeaks, queryCacheSaveStats } from '../src/store.ts'
 
-// 守卫：journalctl 不可用、或 -u ollama 单元没有日志（CI runner 上命令存在但单元为空）
-// 时跳过，不阻塞。只有真能取到 ollama 日志行才算可用。
-function journalAvailable(): boolean {
+// 守卫：只有近 24h 真能取到 ollama 缓存日志行才跑本测试。
+// CI runner 上 journalctl 命令存在、-u ollama 也可能有输出（如 "-- No entries --"），
+// 但 --since 查询返回不了缓存行；用测试本身的查询做判据最稳（issue #3）。
+function cacheLinesAvailable(): string[] {
   try {
-    const out = execSync('journalctl -u ollama -n 5 --no-pager', { stdio: 'pipe' }).toString('utf8')
-    return out.trim().length > 0
+    const since = Math.floor((Date.now() - 86400 * 1000) / 1000)
+    const raw = execSync(`journalctl -u ollama --since "@${since}" --no-pager -o short-iso-precise`, {
+      maxBuffer: 512 * 1024 * 1024,
+    }).toString('utf8')
+    return raw
+      .split('\n')
+      .filter(
+        (l) =>
+          l.includes('cache state:') ||
+          l.includes('prompt cache save took') ||
+          l.includes('prompt cache update took') ||
+          l.includes('saving prompt with length'),
+      )
   } catch {
-    return false
+    return []
   }
 }
 
 describe('P2-3 真实 journal 回放（验收 2/3/4 机械核对）', () => {
   it('近 24h 缓存行 → parser 全解析、配对落库、聚合可反查', () => {
-    if (!journalAvailable()) {
-      console.log('journal 不可用（非本机/权限），跳过')
+    const lines = cacheLinesAvailable()
+    if (lines.length === 0) {
+      console.log('近 24h 没有 ollama 缓存日志行（非本机/权限/单元为空），跳过')
       return
     }
-    const since = Math.floor((Date.now() - 86400 * 1000) / 1000)
-    const raw = execSync(`journalctl -u ollama --since "@${since}" --no-pager -o short-iso-precise`, { maxBuffer: 512 * 1024 * 1024 }).toString('utf8')
-    const lines = raw.split('\n').filter(l =>
-      l.includes('cache state:') || l.includes('prompt cache save took') ||
-      l.includes('prompt cache update took') || l.includes('saving prompt with length'),
-    )
     expect(lines.length).toBeGreaterThan(100)
     const now = new Date()
     const events = lines.map(l => parseLine(l, now)).filter((e): e is NonNullable<typeof e> => e !== null)

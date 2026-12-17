@@ -13,28 +13,40 @@ import { parseLine } from '../src/parser.ts'
 import { ModelLoadTracker } from '../src/model-load.ts'
 import type { ModelLoadMetricValue, MemoryMetricValue } from '../src/types.ts'
 
-function journalAvailable(): boolean {
+// 守卫：只有近 7 天真能取到 ollama 加载日志行才跑本测试。
+// CI runner 上 journalctl 命令存在、-u ollama 也可能有输出（如 "-- No entries --"），
+// 但 --since 查询返回不了相关行；用测试本身的查询做判据最稳（issue #3）。
+function loadLinesAvailable(): string[] {
   try {
-    const out = execSync('journalctl -u ollama -n 5 --no-pager', { stdio: 'pipe' }).toString('utf8')
-    return out.trim().length > 0
+    const since = Math.floor((Date.now() - 7 * 86400 * 1000) / 1000)
+    const raw = execSync(`journalctl -u ollama --since "@${since}" --no-pager -o short-iso`, {
+      maxBuffer: 512 * 1024 * 1024,
+    }).toString('utf8')
+    return raw
+      .split('\n')
+      .filter(
+        (l) =>
+          l.includes('llama-server started in') ||
+          l.includes('loading model tensors') ||
+          l.includes('offloaded') ||
+          l.includes('KV buffer size') ||
+          l.includes('llama_kv_cache: size') ||
+          l.includes('template selection') ||
+          l.includes('msg="gpu memory"') ||
+          l.includes('msg="system memory"'),
+      )
   } catch {
-    return false
+    return []
   }
 }
 
 describe('P2-2 真实 journal 回放（验收 1/2）', () => {
   it('近 7 天 journal → 去重后加载事件数 = 完成锚行数/2，字段全对', () => {
-    if (!journalAvailable()) {
-      console.log('journal 不可用（非本机/权限），跳过')
+    const lines = loadLinesAvailable()
+    if (lines.length === 0) {
+      console.log('近 7 天没有 ollama 加载日志行（非本机/权限/单元为空），跳过')
       return
     }
-    const since = Math.floor((Date.now() - 7 * 86400 * 1000) / 1000)
-    const raw = execSync(`journalctl -u ollama --since "@${since}" --no-pager -o short-iso`, { maxBuffer: 512 * 1024 * 1024 }).toString('utf8')
-    const lines = raw.split('\n').filter(l =>
-      l.includes('llama-server started in') || l.includes('loading model tensors') ||
-      l.includes('offloaded') || l.includes('KV buffer size') || l.includes('llama_kv_cache: size') ||
-      l.includes('template selection') || l.includes('msg="gpu memory"') || l.includes('msg="system memory"'),
-    )
     const now = new Date()
     const events = lines.map(l => parseLine(l, now)).filter((e): e is NonNullable<typeof e> => e !== null)
 
