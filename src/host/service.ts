@@ -25,7 +25,7 @@ import z from '@deepseek-ai/schemastery'
 import type { DatabaseSync } from 'node:sqlite'
 import {
   openDatabase, upsertTask, insertRawLine, queryTasks,
-  deleteOldTasks, deleteOldRaw, listExpiredTaskIds, migrateFromBak,
+  deleteOldTasksReturningIds, deleteOldRaw, migrateFromBak,
   insertAnomaly, ANOMALY_TASK_ID_UNATTRIBUTED,
   insertGpuSample, deleteOldGpuSamples, insertMetric,
 } from '../store.ts'
@@ -264,6 +264,8 @@ export class OllamaMonitor extends Service {
     // 包括父任务已删除的孤儿行）、gpu_samples 随 raw 层、metrics
     // 永久保留不碰。store 只管 DB、这里只管编排（为 P1-1 留接缝）。
     // issue #1：deleteOldRaw 判据改 NOT EXISTS 未结束父任务，孤儿行可清。
+    // issue #2：tasks 清理改 deleteOldTasksReturningIds 单条 DELETE RETURNING
+    // （单变量绑定，大批积压不再触发 SQLite 参数上限阻断清理）。
     this.cleanupTimer = setInterval(() => {
       if (this.disposed) return
       try {
@@ -275,9 +277,11 @@ export class OllamaMonitor extends Service {
         // P0-4 A-4（B2 顺手修，执行书 §二 A-4）：删 DB 行的同时把被清理任务
         // 从内存 tasks Map 与 unmatched 集合移除——此前 tasks 只进不出，
         // getMostRecentActiveTask 每次 O(n) 全量扫，长期运行劣化。
+        // issue #2：删除+取 id 合并为一条 DELETE RETURNING（deleteOldTasksReturningIds，
+        // 单变量绑定、行数无上限；旧 listExpiredTaskIds→deleteOldTasks 两次全量
+        // 扫描消除，且旧形态在 4 万条积压时抛 too many SQL variables）。
         const taskCutoff = Date.now() - this.taskRetentionMs
-        const expiredIds = listExpiredTaskIds(this.db, taskCutoff)
-        deleteOldTasks(this.db, taskCutoff)
+        const expiredIds = deleteOldTasksReturningIds(this.db, taskCutoff)
         for (const id of expiredIds) {
           this.tasks.delete(id)
           this.unmatched.delete(id)

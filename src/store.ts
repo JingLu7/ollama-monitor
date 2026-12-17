@@ -779,6 +779,14 @@ export function queryCacheSaveStats(
 /**
  * Delete tasks older than cutoff. Returns count of deleted tasks.
  *
+ * issue #2：删除直接按 end_ts 条件进行（不再先 SELECT 再按 id 逐个绑定 IN
+ * 删除）——旧实现每个 id 占一个 SQL 变量，SQLite 参数上限（SQLite ≤32766、
+ * node:sqlite 报 SQLITE_MAX_VARIABLE_NUMBER）在停机积压/缩短保留期攒出大批
+ * 过期任务时抛 "too many SQL variables"，清理被阻断且下一轮仍选中整批、
+ * 永远删不动。新实现单条 DELETE 只绑一个 cutoff 变量，行数无上限；返回
+ * changes 即实际删除数（DELETE RETURNING task_id 同语句返回被删 id，
+ * cleanupTimer 用它做内存同步，不再先扫一遍）。
+ *
  * P1-6（12-task A-2）语义收窄：**只删 tasks 行，不再级联删 task_raw**。
  * task_raw 改由 deleteOldRaw 按行 ts 独立清理（过期且无未结束父任务的行才删，
  * issue #1 后含任务行已删的孤儿行）——若继续级联，任务按 taskRetentionDays
@@ -786,12 +794,24 @@ export function queryCacheSaveStats(
  * running 任务（end_ts NULL）永不清理。
  */
 export function deleteOldTasks(db: DatabaseSync, cutoffTs: number): number {
-  const old = db.prepare('SELECT task_id FROM tasks WHERE end_ts IS NOT NULL AND end_ts < ?').all(cutoffTs) as { task_id: number }[]
-  if (old.length === 0) return 0
-  const ids = old.map(r => r.task_id)
-  const placeholders = ids.map(() => '?').join(',')
-  db.prepare(`DELETE FROM tasks WHERE task_id IN (${placeholders})`).run(...ids)
-  return ids.length
+  const info = db.prepare('DELETE FROM tasks WHERE end_ts IS NOT NULL AND end_ts < ?').run(cutoffTs)
+  return Number(info.changes)
+}
+
+/**
+ * issue #2：删除早于 cutoff 的任务并返回被删任务的 id（供 cleanupTimer
+ * 删除成功后同步内存 tasks Map 与 unmatched 集合）。与 deleteOldTasks 同一
+ * 判据（end_ts IS NOT NULL AND end_ts < ?），同一语句 DELETE RETURNING
+ * task_id 返回全部被删 id——单变量绑定，行数无上限，无参数上限风险。
+ *
+ * 与 deleteOldTasks 分开两个函数：deleteOldTasks 是 store.js 垫片既有导出、
+ * 被既有测试直接调用（签名 number 不变）；返回 id 列表的新能力由本函数承担，
+ * cleanupTimer 改用本函数（一次扫描 = 删除 + 拿 id，消除旧实现
+ * listExpiredTaskIds 先扫一遍再删的重复扫描）。
+ */
+export function deleteOldTasksReturningIds(db: DatabaseSync, cutoffTs: number): number[] {
+  const rows = db.prepare('DELETE FROM tasks WHERE end_ts IS NOT NULL AND end_ts < ? RETURNING task_id').all(cutoffTs) as { task_id: number }[]
+  return rows.map(r => r.task_id)
 }
 
 /**
@@ -829,8 +849,9 @@ export function deleteOldRaw(db: DatabaseSync, rawCutoffTs: number): number {
 
 /**
  * P0-4 A-4：列出将被保留期清理的任务 id（end_ts 非空且早于 cutoff）。
- * cleanupTimer 先调本函数拿 ids，再 deleteOldTasks 删 DB 行，最后按 ids
- * 同步清理内存 tasks Map 与 unmatched 集合（B2：内存 Map 只进不出的无界增长）。
+ * 保留为只读预演/观测接口；cleanupTimer 的删除+取 id 已改走
+ * deleteOldTasksReturningIds（issue #2：单条 DELETE RETURNING，一次扫描，
+ * 不再先扫一遍再删）。running 任务（end_ts NULL）永不被列出。
  */
 export function listExpiredTaskIds(db: DatabaseSync, cutoffTs: number): number[] {
   const rows = db.prepare('SELECT task_id FROM tasks WHERE end_ts IS NOT NULL AND end_ts < ?').all(cutoffTs) as { task_id: number }[]

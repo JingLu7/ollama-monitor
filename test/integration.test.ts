@@ -110,11 +110,12 @@ describe('集成冒烟', () => {
 })
 
 // ===== P1-6（12-task）：清理分表编排（执行书 §三验收 2 编排层等价验证）=====
-// cleanupTimer 回调体 = deleteOldRaw → listExpiredTaskIds → deleteOldTasks →
-// 内存同步。定时器本体是小时级 setInterval，载体下 Service.init 不跑
-// （不真启动 journal/GPU），故以回调等价物验证分表语义：tasks 按
-// taskRetentionMs、task_raw 按 rawRetentionMs（过期且无未结束父任务才删）、
-// 互不牵连。
+// cleanupTimer 回调体 = deleteOldRaw → deleteOldTasksReturningIds → 内存同步
+// （issue #2 前为 deleteOldRaw → listExpiredTaskIds → deleteOldTasks → 内存同步，
+// 两次全量扫描合并为一次 DELETE RETURNING）。定时器本体是小时级 setInterval，
+// 载体下 Service.init 不跑（不真启动 journal/GPU），故以回调等价物验证分表语义：
+// tasks 按 taskRetentionMs、task_raw 按 rawRetentionMs（过期且无未结束父任务
+// 才删）、互不牵连。
 
 describe('IT-5 P1-6 清理分表编排', () => {
   it('过期 completed 任务与其 raw 删除、running 任务与其 raw 不动', async () => {
@@ -141,14 +142,15 @@ describe('IT-5 P1-6 清理分表编排', () => {
       .run(old, old, old)
     s.db.prepare('INSERT INTO task_raw (task_id, ts, line) VALUES (2, ?, ?)')
       .run(old, 'old line of running task')
-    // 清理编排等价物（与 cleanupTimer 回调同序：deleteOldRaw 先于
-    // deleteOldTasks）。issue #1 后 deleteOldRaw 判据为 NOT EXISTS 未结束
-    // 父任务，孤儿行不再依赖顺序（任务先删、raw 下一轮兜底也能清）。
-    const { deleteOldTasks, deleteOldRaw, listExpiredTaskIds } = await import('../src/store.ts')
+    // 清理编排等价物（与 cleanupTimer 回调同序：deleteOldRaw 先于 tasks 清理）。
+    // issue #1 后 deleteOldRaw 判据为 NOT EXISTS 未结束父任务，孤儿行不再依赖
+    // 顺序（任务先删、raw 下一轮兜底也能清）。issue #2 后 tasks 清理与内存同步
+    // 合并为 deleteOldTasksReturningIds（单条 DELETE RETURNING：删除 + 返回被删
+    // id，一次扫描；旧 listExpiredTaskIds→deleteOldTasks 两步已废弃于编排路径）。
+    const { deleteOldTasksReturningIds, deleteOldRaw } = await import('../src/store.ts')
     deleteOldRaw(s.db, Date.now() - s.rawRetentionMs)
     const taskCutoff = Date.now() - s.taskRetentionMs
-    const expiredIds = listExpiredTaskIds(s.db, taskCutoff)
-    deleteOldTasks(s.db, taskCutoff)
+    const expiredIds = deleteOldTasksReturningIds(s.db, taskCutoff)
     for (const id of expiredIds) { s.tasks.delete(id); s.unmatched.delete(id) }
     // 断言：completed 任务 1 被删；running 任务 2 在；任务 2 的 raw 不动。
     expect(queryTasks(s.db, {}).map(t => t.task_id)).toEqual([2])
