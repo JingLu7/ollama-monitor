@@ -19,7 +19,11 @@ jobs:
     name: check
     runs-on: ubuntu-latest
     steps:
+      # fetch-depth: 0：compare.test.ts 要从 git 历史提取迁移前基线（2c00c4c:parser.js），
+      # 默认浅克隆（depth 1）拿不到该 commit（issue #3）。
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - uses: pnpm/action-setup@v4
         with:
