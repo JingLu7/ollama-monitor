@@ -461,21 +461,32 @@ export function insertRawLine(db: DatabaseSync, taskId: number, ts: number | nul
   db.prepare('INSERT INTO task_raw (task_id, ts, line) VALUES (?, ?, ?)').run(taskId, ts, line)
 }
 
-/** Query tasks with optional filters. */
+/**
+ * Query tasks with optional filters.
+ *
+ * 时间窗列（issue #5）：timeBy='start'（默认，原语义）dayStart/dayEnd 过滤
+ * start_ts；timeBy='end' 过滤 end_ts（完成时间筛选——统计 days 按 end_ts
+ * 归天，跨午夜任务从统计下钻用 'end' 才能与统计计数对齐；运行中任务
+ * end_ts 为 NULL，SQL 比较天然排除，不另写 IS NOT NULL）。只切换窗口落在
+ * 哪一列，不附加「只看已完成」语义（timeBy='end' 且无时间窗时行为与默认
+ * 完全一致）。
+ */
 export function queryTasks(
   db: DatabaseSync,
-  { limit = 100, offset = 0, dayStart = null, dayEnd = null, status = null }: {
+  { limit = 100, offset = 0, dayStart = null, dayEnd = null, status = null, timeBy = 'start' }: {
     limit?: number
     offset?: number
     dayStart?: number | null
     dayEnd?: number | null
     status?: string | null
+    timeBy?: 'start' | 'end'
   } = {},
 ): TaskRow[] {
+  const tsCol = timeBy === 'end' ? 'end_ts' : 'start_ts'
   let sql = 'SELECT * FROM tasks WHERE 1=1'
   const params: SQLInputValue[] = []
-  if (dayStart !== null) { sql += ' AND start_ts >= ?'; params.push(dayStart) }
-  if (dayEnd !== null) { sql += ' AND start_ts < ?'; params.push(dayEnd) }
+  if (dayStart !== null) { sql += ` AND ${tsCol} >= ?`; params.push(dayStart) }
+  if (dayEnd !== null) { sql += ` AND ${tsCol} < ?`; params.push(dayEnd) }
   if (status !== null) { sql += ' AND status = ?'; params.push(status) }
   sql += ' ORDER BY start_ts DESC LIMIT ? OFFSET ?'
   params.push(limit, offset)
@@ -489,16 +500,18 @@ export function queryTasks(
  */
 export function countTasks(
   db: DatabaseSync,
-  { dayStart = null, dayEnd = null, status = null }: {
+  { dayStart = null, dayEnd = null, status = null, timeBy = 'start' }: {
     dayStart?: number | null
     dayEnd?: number | null
     status?: string | null
+    timeBy?: 'start' | 'end'
   } = {},
 ): number {
+  const tsCol = timeBy === 'end' ? 'end_ts' : 'start_ts'
   let sql = 'SELECT COUNT(*) FROM tasks WHERE 1=1'
   const params: SQLInputValue[] = []
-  if (dayStart !== null) { sql += ' AND start_ts >= ?'; params.push(dayStart) }
-  if (dayEnd !== null) { sql += ' AND start_ts < ?'; params.push(dayEnd) }
+  if (dayStart !== null) { sql += ` AND ${tsCol} >= ?`; params.push(dayStart) }
+  if (dayEnd !== null) { sql += ` AND ${tsCol} < ?`; params.push(dayEnd) }
   if (status !== null) { sql += ' AND status = ?'; params.push(status) }
   const row = db.prepare(sql).get(...params) as { 'COUNT(*)': number } | undefined
   return row?.['COUNT(*)'] ?? 0

@@ -154,18 +154,18 @@ export function dispatchRoute(req: IncomingMessage, res: ServerResponse, deps: R
   if (rest === '/tasks') {
     // ---- 列表 ----
     // A-3-1: v1 参数校验（旧路径维持宽松现状）。
-    let limit: number, offset: number, dayStart: number | null, dayEnd: number | null, status: string | null
+    let limit: number, offset: number, dayStart: number | null, dayEnd: number | null, status: string | null, timeBy: 'start' | 'end'
     try {
-      ;({ limit, offset, dayStart, dayEnd, status } = parseListParams(url.searchParams, versioned))
+      ;({ limit, offset, dayStart, dayEnd, status, timeBy } = parseListParams(url.searchParams, versioned))
     } catch (e) {
       sendError(400, { error: e instanceof Error ? e.message : String(e) })
       return
     }
     try {
-      const rows = queryTasks(db, { limit, offset, dayStart, dayEnd, status })
+      const rows = queryTasks(db, { limit, offset, dayStart, dayEnd, status, timeBy })
       const body: Record<string, unknown> = { tasks: rows.map(r => rowToTask(r)), busy, timestamp: Date.now() }
       // A-4: total 只出现在 v1（两段式：COUNT 与分页同 WHERE）。
-      if (versioned) body.total = countTasks(db, { dayStart, dayEnd, status })
+      if (versioned) body.total = countTasks(db, { dayStart, dayEnd, status, timeBy })
       // P0-1 步骤 5：journal 字段挂 /tasks 响应（v1 与旧路径都挂——《06》
       // 「只增字段不算破坏」；P0-6 落地时字段随 v1 走，不挖坑）。
       send(withJournal(body))
@@ -474,7 +474,7 @@ export function dispatchRoute(req: IncomingMessage, res: ServerResponse, deps: R
  * 非整数 → 400；status 非 running/completed → 400（枚举随路线图扩展）。
  * 返回 { error } 形式的 400 由调用方处理；本函数抛 Error（message 即 {error} 文案）。
  */
-export function parseListParams(searchParams: URLSearchParams, versioned: boolean): { limit: number; offset: number; dayStart: number | null; dayEnd: number | null; status: string | null } {
+export function parseListParams(searchParams: URLSearchParams, versioned: boolean): { limit: number; offset: number; dayStart: number | null; dayEnd: number | null; status: string | null; timeBy: 'start' | 'end' } {
   const rawLimit = searchParams.get('limit') ?? '100'
   const rawOffset = searchParams.get('offset') ?? '0'
   const rawDayStart = searchParams.get('dayStart')
@@ -498,5 +498,19 @@ export function parseListParams(searchParams: URLSearchParams, versioned: boolea
     if (rawStatus !== null && !V1_STATUS_VALUES.has(rawStatus)) throw new Error('invalid status')
   }
 
-  return { limit, offset, dayStart, dayEnd, status: rawStatus }
+  // issue #5：时间窗列切换（start=按开始时间【默认，原语义】/ end=按完成
+  // 时间）。统计 days 按 end_ts 归天，跨午夜任务从统计下钻用 end 才能与
+  // 统计计数对齐。v1 严格：非 start/end → 400；旧路径宽松：缺省/非法值都
+  // 归默认 start（与旧路径「未知参数忽略」现状一致，不破坏既有消费方）。
+  const rawTimeBy = searchParams.get('timeBy')
+  let timeBy: 'start' | 'end' = 'start'
+  if (rawTimeBy !== null) {
+    if (rawTimeBy !== 'start' && rawTimeBy !== 'end') {
+      if (versioned) throw new Error('invalid timeBy')
+    } else {
+      timeBy = rawTimeBy
+    }
+  }
+
+  return { limit, offset, dayStart, dayEnd, status: rawStatus, timeBy }
 }
