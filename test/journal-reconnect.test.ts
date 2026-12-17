@@ -1,5 +1,6 @@
 // journal 重连单测（vitest，07-task A-5）：P0-1 journalctl 断连自动重连。
 // 用例表见 docs/suggestion/02-task/执行书.md §2.4（8 个用例 JR-1~JR-8）。
+// JR-9~JR-12 为 issue #13（日志重连）新增：半行缓冲按 spawn 隔离 + 重连回放去重。
 // 载体：与 state-machine/routes 测试同构——cordis 最小 Context + 假 webServer
 // 构造真实 OllamaMonitor 实例，库用临时文件，HOME 隔离（防 migrateFromBak 污染）。
 //
@@ -19,6 +20,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { OllamaMonitor } from '../src/host/service.ts'
+import { getRawLines } from '../src/store.ts'
 
 // ---- 载体 ----
 
@@ -148,6 +150,29 @@ const iso = (t: number): string => {
   const d = new Date(t)
   const pad = (n: number) => String(n).padStart(2, '0')
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}+0800`
+}
+// 微秒级时间戳行（生产 `-o short-iso-precise` 形态）：issue #13 重连回放去重的
+// 键 = 整行原文，行首即精确时间戳（Date 只有毫秒精度，小数秒补 000；同一
+// millisecond 内不同行用不同 kind/taskId 区分——真实 journal 微秒唯一性同理）。
+const isoPrecise = (t: number): string => {
+  const d = new Date(t)
+  const pad = (n: number, w = 2) => String(n).padStart(w, '0')
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}.${pad(d.getMilliseconds(), 3)}000+0800`
+}
+const linePrecise = (taskId: number, kind: string, ts: number): string => {
+  const prefix = `${isoPrecise(ts)} zigaa-Precision-5820-Tower ollama[4086349]: `
+  switch (kind) {
+    case 'task-start':
+      return prefix + `srv  update_slots: id  0 | task ${taskId} | processing task, is_child = 0`
+    case 'n-gen':
+      return prefix + `slot print_timing: id  0 | task ${taskId} | n_gen =   287, tg =  95.30 t/s, tg_3s =  95.63 t/s`
+    case 'release':
+      return prefix + `slot      release: id  0 | task ${taskId} | stop processing: n_tokens = 219571, truncated = 0`
+    case 'idle':
+      return prefix + `srv  update_slots: all slots are idle`
+    default:
+      throw new Error('unknown kind ' + kind)
+  }
 }
 const line = (taskId: number, kind: string, ts: number): string => {
   const prefix = `${iso(ts)} zigaa-Precision-5820-Tower ollama[4086349]: `
@@ -444,6 +469,230 @@ describe('JR-8 parseFailCount 递增', () => {
       expect(Math.abs(s.journalState.lastSeenTs! - Math.floor(t / 1000) * 1000)).toBeLessThan(1000)
       expect(s.journalStateSnapshot().status).toBe('following')
     } finally {
+      s.disposed = true
+      s.stopJournal()
+    }
+  })
+})
+
+// ===== issue #13：半行缓冲按 spawn 隔离 + 重连回放去重 =====
+//
+// 去重判据（journal.ts startJournal 内 data 闸门）：
+//  - 重叠窗口 = [sinceArg 秒首, 上一进程 lastSeenTs]。窗口外的行（ts 晚于
+//    prevLastSeenTs，或无时间戳）是断档期新产生/首见行，一律放行；
+//  - 窗口内按「整行原文」为键，比「本 spawn 到达序号」与「跨 spawn 累计已消费
+//    次数」：序号 ≤ 已消费次数 → 是 --since 重放，丢弃；否则放行并累计。
+// 观测点：task_raw 落库（无重复）+ SSE task-start 事件（无重复）+ processLine
+// 调用 spy（消费计数）+ journalState.lastSeenTs（时间锚点不回退）。
+//
+// 时间基准：必须取「最近 1h 内、对齐到秒」的过去时刻。--since 锚点有 1h 回看
+// 上限（SINCE_CAP_MS）——行时间戳若早于 now-1h，重连 --since 被钳到 now-1h、
+// spawn 起点账本裁剪会把更早的条目删掉，「journal 会重放该行」的前提不成立，
+// 重放场景失真。对齐到秒保证 floor(lastSeenTs/1000)*1000 == lastSeenTs，裁剪
+// 判据 ts < sinceMs 不误伤重叠秒内的条目。
+const recentBase = (): number => Math.floor((Date.now() - 60_000) / 1000) * 1000
+
+describe('JR-9 issue#13 半行缓冲按 spawn 隔离 + 重连回放去重（主场景）', () => {
+  it('A,B,半行C 后重连：A-D 各消费一次、无 raw/SSE 重复、C 完整、时间锚点不回退', () => {
+    const s = fresh('jr9.sqlite')
+    s.disposed = false
+    const spawn = makeFakeSpawn([])
+    s.spawnJournal = spawn as unknown as OllamaMonitor['journal']['spawnJournal']
+    const cap = captureTimers()
+    const rand = vi.spyOn(Math, 'random').mockReturnValue(0.5)
+    // processLine 调用 spy：deps 注入的箭头是 `(line) => this.processLine(line)`，
+    // 实例属性被覆盖后箭头在调用时才解析 this.processLine → spy 生效。
+    const consumed: string[] = []
+    const origProcessLine = s.processLine.bind(s)
+    s.processLine = (line: string) => { consumed.push(line); origProcessLine(line) }
+    try {
+      s.startJournal()
+      s.journalSpawnedAt = Date.now() - 600
+      const p1 = s.journalProc as FakeProc
+
+      // 基准时刻：最近 1h 内、对齐到秒的过去时刻（见文件头时间基准注）。
+      const T0 = recentBase()
+      // 行文本（微秒级时间戳，行首即精确时间）：
+      // C 用 n-gen 而非 release——release 行完成后 service 清 currentTaskId
+      // （P0-4 既有语义），release 行本身 rawLineTaskId=null → 无主不落 task_raw；
+      // n-gen 行 currentTaskId 仍指向任务，正常落库，raw 断言才成立。
+      const A = linePrecise(1, 'task-start', T0)
+      const B = linePrecise(1, 'n-gen', T0 + 100)
+      const halfC = linePrecise(1, 'n-gen', T0 + 200).slice(0, 30) // 残缺半行（无换行）
+      const C = linePrecise(1, 'n-gen', T0 + 200)
+      const D = linePrecise(2, 'task-start', T0 + 300)
+
+      // 进程1：A、B 完整行 + 半行 C（无换行，留 buffer）。
+      p1.stdout.emit('data', A + '\n' + B + '\n' + halfC)
+      expect(s.journalState.lastSeenTs).toBe(T0 + 100) // B 的 ts；halfC 无换行不处理
+      expect(consumed).toEqual([A, B])
+
+      // 进程1 close：buffer（含 halfC）随闭包丢弃。重连。
+      p1.emit('close', 1, null)
+      expect(fireReconnect(cap, spawn)).toBe(true)
+      expect(spawn.calls.length).toBe(2)
+      const p2 = s.journalProc as FakeProc
+      // --since 锚点 = lastSeenTs 向下取整到秒 → 重放 A、B、完整 C。
+      const sinceArg = spawn.calls[1]!.args[spawn.calls[1]!.args.indexOf('--since') + 1]!
+      const sinceSec = parseInt(sinceArg.slice(1), 10)
+      expect(sinceSec).toBe(Math.floor((T0 + 100) / 1000))
+
+      // 进程2：重放 A、B、完整 C，再新 D。
+      p2.stdout.emit('data', A + '\n' + B + '\n' + C + '\n' + D + '\n')
+
+      // A、B 被重放判重丢弃；C 完整消费（半行未消费过、计数不含它）；D 放行。
+      expect(consumed).toEqual([A, B, C, D])
+      // 时间锚点不回退（C 的 ts=T0+200 与 lastSeenTs 相等，D 推进）。
+      expect(s.journalState.lastSeenTs).toBe(T0 + 300)
+
+      // task_raw 无重复：task 1 的 A、B、C 各一行；task 2 的 D 一行。
+      const raw1 = getRawLines(s.db, 1)
+      expect(raw1.map(r => r.line)).toEqual([A, B, C])
+      const raw2 = getRawLines(s.db, 2)
+      expect(raw2.map(r => r.line)).toEqual([D])
+
+      // SSE task-start 无重复：只有 task 1（A）与 task 2（D）各一条。
+      // task-start 事件发布条件：event.kind==='task-start' && task!==null && ts!==null。
+      const tsStarts = (s.events as unknown as { buffer: { event: string; data: unknown }[] }).buffer
+        .filter(e => e.event === 'task-start')
+      expect(tsStarts.length).toBe(2)
+      expect(tsStarts.map(e => (e.data as { taskId: number }).taskId)).toEqual([1, 2])
+    } finally {
+      cap.restore()
+      rand.mockRestore()
+      s.processLine = origProcessLine
+      s.disposed = true
+      s.stopJournal()
+    }
+  })
+})
+
+describe('JR-10 issue#13 同秒同文本两条合法消息', () => {
+  it('首进程各放行各累计，重连回放全判重，净效果每条恰消费一次', () => {
+    const s = fresh('jr10.sqlite')
+    s.disposed = false
+    const spawn = makeFakeSpawn([])
+    s.spawnJournal = spawn as unknown as OllamaMonitor['journal']['spawnJournal']
+    const cap = captureTimers()
+    const rand = vi.spyOn(Math, 'random').mockReturnValue(0.5)
+    const consumed: string[] = []
+    const origProcessLine = s.processLine.bind(s)
+    s.processLine = (line: string) => { consumed.push(line); origProcessLine(line) }
+    try {
+      s.startJournal()
+      s.journalSpawnedAt = Date.now() - 600
+      const p1 = s.journalProc as FakeProc
+      const T0 = recentBase() // 最近 1h 内、对齐到秒的过去时刻（见文件头时间基准注）
+      // 同秒、同文本、同 taskId 的两条合法 task-start（真实 journal 微秒唯一，
+      // 此处用相同微秒构造「整行原文相同」的最严苛判重场景）。
+      const X = linePrecise(1, 'task-start', T0)
+      // 进程1：两条都放行（ts 晚于 prevLastSeenTs=null → 窗口外）。
+      p1.stdout.emit('data', X + '\n' + X + '\n')
+      expect(consumed).toEqual([X, X])
+      expect(s.journalState.lastSeenTs).toBe(T0)
+
+      // close → 重连。进程2 重放两条 X（ts=T0 ≤ prevLastSeenTs=T0 → 窗口内）。
+      p1.emit('close', 1, null)
+      expect(fireReconnect(cap, spawn)).toBe(true)
+      const p2 = s.journalProc as FakeProc
+      p2.stdout.emit('data', X + '\n' + X + '\n')
+      // 两条重放全判重丢弃（本 spawn 到达序号 1、2 ≤ 累计已消费 2）。
+      expect(consumed).toEqual([X, X])
+      // raw 落库：task-start 行 currentTaskId=1 → task_raw 两条（无去重，落库侧
+      // 不去重是既有语义；去重闸门在 processLine 之前，重放行根本到不了落库）。
+      expect(getRawLines(s.db, 1).length).toBe(2)
+    } finally {
+      cap.restore()
+      rand.mockRestore()
+      s.processLine = origProcessLine
+      s.disposed = true
+      s.stopJournal()
+    }
+  })
+})
+
+describe('JR-11 issue#13 连续重连（三次 spawn）', () => {
+  it('每段新行放行、跨段重放全丢弃', () => {
+    const s = fresh('jr11.sqlite')
+    s.disposed = false
+    const spawn = makeFakeSpawn([])
+    s.spawnJournal = spawn as unknown as OllamaMonitor['journal']['spawnJournal']
+    const cap = captureTimers()
+    const rand = vi.spyOn(Math, 'random').mockReturnValue(0.5)
+    const consumed: string[] = []
+    const origProcessLine = s.processLine.bind(s)
+    s.processLine = (line: string) => { consumed.push(line); origProcessLine(line) }
+    try {
+      s.startJournal()
+      s.journalSpawnedAt = Date.now() - 600
+      const T0 = recentBase() // 最近 1h 内、对齐到秒的过去时刻（见文件头时间基准注）
+      const A = linePrecise(1, 'task-start', T0)
+      const B = linePrecise(1, 'n-gen', T0 + 100)
+      const C = linePrecise(1, 'release', T0 + 200)
+      const D = linePrecise(2, 'task-start', T0 + 300)
+
+      // 进程1：A、B。
+      let p = s.journalProc as FakeProc
+      p.stdout.emit('data', A + '\n' + B + '\n')
+      expect(consumed).toEqual([A, B])
+
+      // close → 进程2：重放 A、B + 新 C。
+      p.emit('close', 1, null)
+      expect(fireReconnect(cap, spawn)).toBe(true)
+      p = s.journalProc as FakeProc
+      p.stdout.emit('data', A + '\n' + B + '\n' + C + '\n')
+      expect(consumed).toEqual([A, B, C])
+
+      // close → 进程3：重放 B、C + 新 D（--since 锚点 = C 的秒）。
+      p.emit('close', 1, null)
+      expect(fireReconnect(cap, spawn)).toBe(true)
+      p = s.journalProc as FakeProc
+      p.stdout.emit('data', B + '\n' + C + '\n' + D + '\n')
+      expect(consumed).toEqual([A, B, C, D])
+      expect(s.journalState.lastSeenTs).toBe(T0 + 300)
+    } finally {
+      cap.restore()
+      rand.mockRestore()
+      s.processLine = origProcessLine
+      s.disposed = true
+      s.stopJournal()
+    }
+  })
+})
+
+describe('JR-12 issue#13 无重叠窗口（断档期新行）', () => {
+  it('ts 晚于 prevLastSeenTs 的行一律放行、不误判为重复', () => {
+    const s = fresh('jr12.sqlite')
+    s.disposed = false
+    const spawn = makeFakeSpawn([])
+    s.spawnJournal = spawn as unknown as OllamaMonitor['journal']['spawnJournal']
+    const cap = captureTimers()
+    const rand = vi.spyOn(Math, 'random').mockReturnValue(0.5)
+    const consumed: string[] = []
+    const origProcessLine = s.processLine.bind(s)
+    s.processLine = (line: string) => { consumed.push(line); origProcessLine(line) }
+    try {
+      s.startJournal()
+      s.journalSpawnedAt = Date.now() - 600
+      const p1 = s.journalProc as FakeProc
+      const T0 = recentBase() // 最近 1h 内、对齐到秒的过去时刻（见文件头时间基准注）
+      const A = linePrecise(1, 'task-start', T0)
+      p1.stdout.emit('data', A + '\n')
+      expect(s.journalState.lastSeenTs).toBe(T0)
+
+      // close → 重连。进程2 只送达断档期新行 D（ts 晚于 prevLastSeenTs=T0）。
+      p1.emit('close', 1, null)
+      expect(fireReconnect(cap, spawn)).toBe(true)
+      const p2 = s.journalProc as FakeProc
+      const D = linePrecise(2, 'task-start', T0 + 5000) // 5s 后，远超窗口
+      p2.stdout.emit('data', D + '\n')
+      // D 在窗口外（ts > prevLastSeenTs）→ 放行，不因「整行原文未见」误判。
+      expect(consumed).toEqual([A, D])
+      expect(s.journalState.lastSeenTs).toBe(T0 + 5000)
+    } finally {
+      cap.restore()
+      rand.mockRestore()
+      s.processLine = origProcessLine
       s.disposed = true
       s.stopJournal()
     }
