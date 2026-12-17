@@ -461,7 +461,15 @@ export function insertRawLine(db: DatabaseSync, taskId: number, ts: number | nul
   db.prepare('INSERT INTO task_raw (task_id, ts, line) VALUES (?, ?, ?)').run(taskId, ts, line)
 }
 
-/** Query tasks with optional filters. */
+/**
+ * Query tasks with optional filters.
+ *
+ * 排序（issue #7）：`ORDER BY start_ts DESC, task_id DESC`——task_id 是主键
+ * （每行唯一），作平手裁决键让相同 start_ts 的行有确定次序：轮询期间新增任务
+ * 不再破坏分页（新行若 start_ts 更早只会排在后面，不会把已读过的行挤出
+ * 窗口；平手行按 task_id 降序与整体 start_ts 降序同向）。idx_tasks_start_ts
+ * 单列索引对平手裁决的少量行排序开销可忽略，不加新索引。
+ */
 export function queryTasks(
   db: DatabaseSync,
   { limit = 100, offset = 0, dayStart = null, dayEnd = null, status = null }: {
@@ -477,7 +485,7 @@ export function queryTasks(
   if (dayStart !== null) { sql += ' AND start_ts >= ?'; params.push(dayStart) }
   if (dayEnd !== null) { sql += ' AND start_ts < ?'; params.push(dayEnd) }
   if (status !== null) { sql += ' AND status = ?'; params.push(status) }
-  sql += ' ORDER BY start_ts DESC LIMIT ? OFFSET ?'
+  sql += ' ORDER BY start_ts DESC, task_id DESC LIMIT ? OFFSET ?'
   params.push(limit, offset)
   return db.prepare(sql).all(...params) as TaskRow[]
 }
