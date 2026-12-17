@@ -9,8 +9,22 @@ import { parseLine } from '../src/parser.ts'
 import { CacheSaveTracker } from '../src/cache-save.ts'
 import { openDatabase, insertMetric, queryMetrics, queryCachePoolPeaks, queryCacheSaveStats } from '../src/store.ts'
 
+// 与 p22-journal-replay 同款守卫：journalctl 不可用（CI/非本机）时跳过，不阻塞。
+function journalAvailable(): boolean {
+  try {
+    execSync('journalctl -u ollama -n 1 --no-pager', { stdio: 'pipe' })
+    return true
+  } catch {
+    return false
+  }
+}
+
 describe('P2-3 真实 journal 回放（验收 2/3/4 机械核对）', () => {
   it('近 24h 缓存行 → parser 全解析、配对落库、聚合可反查', () => {
+    if (!journalAvailable()) {
+      console.log('journal 不可用（非本机/权限），跳过')
+      return
+    }
     const since = Math.floor((Date.now() - 86400 * 1000) / 1000)
     const raw = execSync(`journalctl -u ollama --since "@${since}" --no-pager -o short-iso-precise`, { maxBuffer: 512 * 1024 * 1024 }).toString('utf8')
     const lines = raw.split('\n').filter(l =>

@@ -7,7 +7,8 @@
 // .tmp/ 在 .gitignore，不入版本库。若基线文件缺失则跳过（不阻塞），但执行
 // 阶段必须保证基线在位（A-0 已建基线 commit）。
 import { describe, it, expect } from 'vitest'
-import { readFileSync, existsSync } from 'node:fs'
+import { readFileSync, existsSync, mkdirSync, writeFileSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { dirname, join } from 'node:path'
 import { parseLine as parseLineNew, parseTimestamp as parseTimestampNew, parseLines as parseLinesNew } from '../src/parser.ts'
@@ -15,6 +16,24 @@ import { parseLine as parseLineNew, parseTimestamp as parseTimestampNew, parseLi
 const here = dirname(fileURLToPath(import.meta.url))
 const root = join(here, '..')
 const baselinePath = join(root, '.tmp', 'parser-baseline.js')
+
+// 基线文件缺失时自动从 git 提取（issue #3：全新检出 CI 上 .tmp/ 不在版本库）。
+// 基线 commit 2c00c4c 在版本历史里，git show 即可重建；提取失败才报缺失。
+function ensureBaseline(): void {
+  if (existsSync(baselinePath)) return
+  try {
+    mkdirSync(join(root, '.tmp'), { recursive: true })
+    const content = execFileSync('git', ['show', '2c00c4c:parser.js'], {
+      cwd: root,
+      encoding: 'utf8',
+      maxBuffer: 16 * 1024 * 1024,
+    })
+    writeFileSync(baselinePath, content)
+  } catch {
+    /* 提取不了就留给「基线文件在位」用例报错 */
+  }
+}
+ensureBaseline()
 
 // deepEq：逐字段全等，NaN 用 Number.isNaN 判等（NaN==NaN 视为一致），
 // 其余用 Object.is（区分 +0/-0，且不做 JSON 序列化的 null 误判）。

@@ -72,9 +72,24 @@ describe('P2-2 routes', () => {
     expect(legacy.status).toBe(404)
   })
 
-  it('/ps 代理 ollama /api/ps（本机 ollama 在跑 → available:true 带驻留模型）', async () => {
+  it('/ps 代理 ollama /api/ps（ollama 在跑 → available:true；不在跑 → available:false 不报错）', async () => {
     // 走真实 handleRoute（deps.ps 已接线）；上一用例的 get() 助手是裸 dispatchRoute
     // 不注入 ps，故这里直接起 server 挂 svc.handleRoute。
+    // issue #3：CI/全新检出上本机没有 ollama，不能硬断言 available:true。
+    // 先探测 11434 是否可达，按实际可达性断言对应分支（两种都是该路由的契约）。
+    let ollamaUp = false
+    try {
+      const ctrl = new AbortController()
+      const timer = setTimeout(() => ctrl.abort(), 1500)
+      try {
+        const probe = await fetch('http://127.0.0.1:11434/api/ps', { signal: ctrl.signal })
+        ollamaUp = probe.ok
+      } finally {
+        clearTimeout(timer)
+      }
+    } catch {
+      ollamaUp = false
+    }
     const r = await new Promise<{ status: number; body: unknown }>((resolve, reject) => {
       const server = createServer((req, res) => svc!.handleRoute(req, res))
       server.listen(0, async () => {
@@ -89,9 +104,11 @@ describe('P2-2 routes', () => {
     })
     expect(r.status).toBe(200)
     const body = r.body as { available: boolean; models: Array<Record<string, unknown>> }
-    expect(body.available).toBe(true)
+    expect(body.available).toBe(ollamaUp)
     expect(Array.isArray(body.models)).toBe(true)
-    console.log('/ps models:', JSON.stringify(body.models.map(m => ({ name: m.name, size_vram: m.size_vram, context_length: m.context_length }))))
+    if (ollamaUp) {
+      console.log('/ps models:', JSON.stringify(body.models.map(m => ({ name: m.name, size_vram: m.size_vram, context_length: m.context_length }))))
+    }
   })
 
   it('/ps deps 缺省 → available:false 不报错', async () => {
