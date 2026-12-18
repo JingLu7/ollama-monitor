@@ -147,11 +147,19 @@ describe('IT-5 P1-6 清理分表编排', () => {
     // 顺序（任务先删、raw 下一轮兜底也能清）。issue #2 后 tasks 清理与内存同步
     // 合并为 deleteOldTasksReturningIds（单条 DELETE RETURNING：删除 + 返回被删
     // id，一次扫描；旧 listExpiredTaskIds→deleteOldTasks 两步已废弃于编排路径）。
+    // issue #10：返回的 task_id 是实例 id，内存 Map 以上游 id 为键——经
+    // instanceUpstream 反查（手工插行未建索引时回退 task_id，与行 ollama_task_id
+    // 缺省语义一致）；内存同步与 service cleanupTimer 回调逐行同构。
     const { deleteOldTasksReturningIds, deleteOldRaw } = await import('../src/store.ts')
     deleteOldRaw(s.db, Date.now() - s.rawRetentionMs)
     const taskCutoff = Date.now() - s.taskRetentionMs
     const expiredIds = deleteOldTasksReturningIds(s.db, taskCutoff)
-    for (const id of expiredIds) { s.tasks.delete(id); s.unmatched.delete(id) }
+    for (const instanceId of expiredIds) {
+      const upstreamId = s.instanceUpstream.get(instanceId) ?? instanceId
+      s.tasks.delete(upstreamId)
+      s.unmatched.delete(upstreamId)
+      s.instanceUpstream.delete(instanceId)
+    }
     // 断言：completed 任务 1 被删；running 任务 2 在；任务 2 的 raw 不动。
     expect(queryTasks(s.db, {}).map(t => t.task_id)).toEqual([2])
     const raw1 = s.db.prepare('SELECT COUNT(*) AS n FROM task_raw WHERE task_id = 1').get() as { n: number }
