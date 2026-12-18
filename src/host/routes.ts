@@ -174,18 +174,18 @@ export function dispatchRoute(req: IncomingMessage, res: ServerResponse, deps: R
   if (rest === '/tasks') {
     // ---- 列表 ----
     // A-3-1: v1 参数校验（旧路径维持宽松现状）。
-    let limit: number, offset: number, dayStart: number | null, dayEnd: number | null, status: string | null
+    let limit: number, offset: number, dayStart: number | null, dayEnd: number | null, status: string | null, timeBy: 'start' | 'end'
     try {
-      ;({ limit, offset, dayStart, dayEnd, status } = parseListParams(url.searchParams, versioned))
+      ;({ limit, offset, dayStart, dayEnd, status, timeBy } = parseListParams(url.searchParams, versioned))
     } catch (e) {
       sendError(400, { error: e instanceof Error ? e.message : String(e) })
       return
     }
     try {
-      const rows = queryTasks(db, { limit, offset, dayStart, dayEnd, status })
+      const rows = queryTasks(db, { limit, offset, dayStart, dayEnd, status, timeBy })
       const body: Record<string, unknown> = { tasks: rows.map(r => rowToTask(r)), busy, timestamp: Date.now() }
       // A-4: total 只出现在 v1（两段式：COUNT 与分页同 WHERE）。
-      if (versioned) body.total = countTasks(db, { dayStart, dayEnd, status })
+      if (versioned) body.total = countTasks(db, { dayStart, dayEnd, status, timeBy })
       // P0-1 步骤 5：journal 字段挂 /tasks 响应（v1 与旧路径都挂——《06》
       // 「只增字段不算破坏」；P0-6 落地时字段随 v1 走，不挖坑）。
       send(withJournal(body))
@@ -508,15 +508,32 @@ export function dispatchRoute(req: IncomingMessage, res: ServerResponse, deps: R
  * （负数 → 400，超上限不 clamp——超大 offset 自然空集，无资源风险）；
  * dayStart/dayEnd 传了但非严格整数 → 400（空串同样 400：URLSearchParams 的
  * `dayStart=` 返回 ''，缺省才是 null）；status 非 running/completed → 400
- * （枚举随路线图扩展）。
+ * （枚举随路线图扩展）；timeBy 非 start/end → 400（issue #5，v1 严格）。
  * 返回 { error } 形式的 400 由调用方处理；本函数抛 Error（message 即 {error} 文案）。
  */
-export function parseListParams(searchParams: URLSearchParams, versioned: boolean): { limit: number; offset: number; dayStart: number | null; dayEnd: number | null; status: string | null } {
+export function parseListParams(searchParams: URLSearchParams, versioned: boolean): { limit: number; offset: number; dayStart: number | null; dayEnd: number | null; status: string | null; timeBy: 'start' | 'end' } {
   const rawLimit = searchParams.get('limit') ?? '100'
   const rawOffset = searchParams.get('offset') ?? '0'
   const rawDayStart = searchParams.get('dayStart')
   const rawDayEnd = searchParams.get('dayEnd')
   const rawStatus = searchParams.get('status')
+  const rawTimeBy = searchParams.get('timeBy')
+
+  // issue #5：时间窗列切换（start=按开始时间【默认，原语义】/ end=按完成
+  // 时间）。统计 days 按 end_ts 归天，跨午夜任务从统计下钻用 end 才能与
+  // 统计计数对齐。注意 end 不排除 stale（stale 有 end_ts）：要与统计
+  // computeStats（status='completed'）计数对齐须另带 status=completed，
+  // 面板下钻即如此（src/client/date-filter.ts buildDrillQueryParams）。
+  // v1 严格：非 start/end → 400；旧路径宽松：缺省/非法值都
+  // 归默认 start（与旧路径「未知参数忽略」现状一致，不破坏既有消费方）。
+  let timeBy: 'start' | 'end' = 'start'
+  if (rawTimeBy !== null) {
+    if (rawTimeBy !== 'start' && rawTimeBy !== 'end') {
+      if (versioned) throw new Error('invalid timeBy')
+    } else {
+      timeBy = rawTimeBy
+    }
+  }
 
   if (versioned) {
     // v1 严格：完整十进制字符串校验（issue #4），缺省走上面的 ?? 默认值。
@@ -528,7 +545,7 @@ export function parseListParams(searchParams: URLSearchParams, versioned: boolea
     const dayStart = rawDayStart !== null ? parseStrictInt(rawDayStart, 'dayStart') : null
     const dayEnd = rawDayEnd !== null ? parseStrictInt(rawDayEnd, 'dayEnd') : null
     if (rawStatus !== null && !V1_STATUS_VALUES.has(rawStatus)) throw new Error('invalid status')
-    return { limit, offset, dayStart, dayEnd, status: rawStatus }
+    return { limit, offset, dayStart, dayEnd, status: rawStatus, timeBy }
   }
 
   // 旧路径：维持宽松现状（parseInt 前缀截断、NaN 进 SQL、负 limit 全表）。
@@ -536,5 +553,5 @@ export function parseListParams(searchParams: URLSearchParams, versioned: boolea
   const offset = parseInt(rawOffset, 10)
   const dayStart = rawDayStart !== null ? parseInt(rawDayStart, 10) : null
   const dayEnd = rawDayEnd !== null ? parseInt(rawDayEnd, 10) : null
-  return { limit, offset, dayStart, dayEnd, status: rawStatus }
+  return { limit, offset, dayStart, dayEnd, status: rawStatus, timeBy }
 }
