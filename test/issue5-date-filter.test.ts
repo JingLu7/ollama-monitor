@@ -5,6 +5,9 @@
 // ② 筛选换算 buildDayFilterWindow（panel/anomaly-list 共用）：today/week/
 //    custom 起止独立、仅填一端、反向区间拒绝；
 // ③ API /v1/tasks timeBy=end（统计按 end_ts 归天，跨午夜任务下钻对齐）；
+//    审查修复补：stale 口径——store 层 timeBy=end 单独不排除 stale（通用
+//    语义固化），面板下钻经 buildDrillQueryParams 带 timeBy=end +
+//    status=completed 与 computeStats 同口径，stale 中断任务不进下钻；
 // ④ 时区矩阵：在 UTC / Asia/Shanghai / America/New_York（有 DST）下逐时区
 //    跑同一组断言（process.env.TZ 运行时切换，Node 即改即生效——本文件
 //    已实测），vitest.config.ts 的 TZ=Asia/Shanghai 只作默认值。
@@ -18,11 +21,11 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { dispatchRoute } from '../src/host/routes.ts'
-import { upsertTask, openDatabase, insertAnomaly, queryTasks } from '../src/store.ts'
+import { upsertTask, openDatabase, insertAnomaly, queryTasks, countTasks } from '../src/store.ts'
 import { computeStats } from '../src/stats.ts'
 import { fmtDateInput, parseDateInput, nextDayStart } from '../src/dates.ts'
 import { dayStart } from '../src/client/format.ts'
-import { buildDayFilterWindow } from '../src/client/date-filter.ts'
+import { buildDayFilterWindow, buildDrillQueryParams } from '../src/client/date-filter.ts'
 import { fmtDateInput as fmtDateInputReexport } from '../src/client/format.ts'
 
 const TZ_BACKUP = process.env.TZ
@@ -190,12 +193,14 @@ describe('issue #5 ③：API /v1/tasks timeBy=end（统计下钻完成时间筛�
   let homeBackup: string | undefined
   let server: Server | null = null
   let baseUrl = ''
+  let serverDb: ReturnType<typeof openDatabase>
 
   beforeAll(async () => {
     dir = mkdtempSync(join(tmpdir(), 'om-issue5-'))
     homeBackup = process.env.HOME
     process.env.HOME = join(dir, 'fake-home')
     const db = openDatabase(join(dir, 'issue5.sqlite'))
+    serverDb = db
     // 冻结数据（上海时区语义；timeBy 断言用相对毫秒，不依赖 TZ）：
     // t1：16 日 23:00 开始、17 日 01:00 结束——跨午夜任务。
     // t2：17 日 10:00 开始并结束（当日任务）。
@@ -293,6 +298,57 @@ describe('issue #5 ③：API /v1/tasks timeBy=end（统计下钻完成时间筛�
     const { body } = await get(`/api/ollama-monitor/v1/tasks?dayStart=${base}&dayEnd=${base + 24 * 3600 * 1000}&timeBy=start`)
     const b = body as { tasks: { taskId: number }[] }
     expect(b.tasks.map(t => t.taskId).sort()).toEqual([2, 3])
+  })
+
+  // ---- 审查修复 finding 1：stale 口径与下钻附加参数 ----
+
+  it('store 层：timeBy=end 不排除 stale（通用语义固化——口径对齐归调用方带 status）', () => {
+    const db = openDatabase(join(dir, 'issue5-stale.sqlite'))
+    const base = localMidnight('Asia/Shanghai', 2026, 12, 17)
+    // t4：16 日 23:30 开始的跨午夜长任务卡死，scanStale 语义置 stale、
+    // end_ts=lastEventTs 落 17 日（service.ts scanStale / startupReconcile
+    // end_ts=start_ts 是同型形态）——只有 stale 有 end_ts 落在窗口内。
+    const t4s = base - 30 * 60 * 1000
+    const t4e = base + 30 * 60 * 1000 // 17 日 00:30
+    upsertTask(db, { taskId: 4, startTs: t4s, endTs: t4e, status: 'stale', createdTs: t4s, lastEventTs: t4e })
+    const win = { dayStart: base, dayEnd: base + 24 * 3600 * 1000 }
+    // 只切 timeBy=end：stale 行照样命中（store 层不附加状态语义）。
+    expect(queryTasks(db, { ...win, timeBy: 'end', limit: 100 }).map(r => r.task_id)).toEqual([4])
+    expect(countTasks(db, { ...win, timeBy: 'end' })).toBe(1)
+    // 下钻口径（timeBy=end + status=completed）：与 computeStats 同 WHERE 形态，
+    // stale 排除——这就是面板下钻带上的附加条件。
+    expect(queryTasks(db, { ...win, timeBy: 'end', status: 'completed', limit: 100 })).toHaveLength(0)
+    expect(countTasks(db, { ...win, timeBy: 'end', status: 'completed' })).toBe(0)
+    // computeStats 同库同窗：stale 不计入统计（status='completed' 过滤），
+    // 两侧口径一致——下钻列表不会比统计行多出「中断」任务。
+    const stats = computeStats(db, { retentionMs: 30 * 24 * 3600 * 1000 })
+    const day17 = stats.days.find(d => d.dayStart === dayStart(base))
+    expect(day17?.taskCount ?? 0).toBe(0)
+    db.close()
+  })
+
+  it('下钻附加参数 buildDrillQueryParams：锚点相符 → timeBy=end + status=completed；否则 null', () => {
+    const base = localMidnight('Asia/Shanghai', 2026, 12, 17)
+    const win = buildDayFilterWindow('custom', { start: '2026-12-17', end: '2026-12-17' }, Date.now())
+    // 窗口左端 = 下钻锚点：附加两参数（与 computeStats 同口径）。
+    expect(buildDrillQueryParams(win, base)).toEqual({ timeBy: 'end', status: 'completed' })
+    // 非下钻态 / 锚点被手动筛选改掉 / 反向区间：返回 null，保留列表默认语义。
+    expect(buildDrillQueryParams(win, null)).toBeNull()
+    expect(buildDrillQueryParams(win, base + 3600 * 1000)).toBeNull()
+    const bad = buildDayFilterWindow('custom', { start: '2026-12-18', end: '2026-12-17' }, Date.now())
+    expect(buildDrillQueryParams(bad, base)).toBeNull()
+  })
+
+  it('下钻附加参数走 API：timeBy=end + status=completed 与 computeStats 计数一致（含 stale 库）', async () => {
+    // server 库（t1/t2/t3 冻结数据）加一条 stale 行（t4，end_ts 落 17 日）。
+    const base = localMidnight('Asia/Shanghai', 2026, 12, 17)
+    upsertTask(serverDb, { taskId: 4, startTs: base - 30 * 60 * 1000, endTs: base + 30 * 60 * 1000, status: 'stale', createdTs: base - 30 * 60 * 1000, lastEventTs: base + 30 * 60 * 1000 })
+    const { body } = await get(`/api/ollama-monitor/v1/tasks?dayStart=${base}&dayEnd=${base + 24 * 3600 * 1000}&timeBy=end&status=completed`)
+    const b = body as { tasks: { taskId: number }[]; total: number }
+    // 下钻命中 t1 + t2（17 日完成）；t4 stale 被 status=completed 排除、
+    // t3 running 被 end_ts NULL 排除——与 computeStats days 17 日计数一致。
+    expect(b.tasks.map(t => t.taskId).sort()).toEqual([1, 2])
+    expect(b.total).toBe(2)
   })
 })
 

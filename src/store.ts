@@ -600,6 +600,12 @@ export function insertRawLine(db: DatabaseSync, taskId: number, ts: number | nul
  * end_ts 为 NULL，SQL 比较天然排除，不另写 IS NOT NULL）。只切换窗口落在
  * 哪一列，不附加「只看已完成」语义（timeBy='end' 且无时间窗时行为与默认
  * 完全一致）。
+ *
+ * stale 口径（审查修复 finding 1）：scanStale 置 stale 时写 endTs=
+ * lastEventTs，stale 行 end_ts 会落进 timeBy='end' 窗口——而 computeStats
+ * 只统计 status='completed'。store 层保持「只切列」通用语义，口径对齐由
+ * 调用方负责：面板统计下钻经 buildDrillQueryParams 同时带 timeBy=end 与
+ * status=completed（src/client/date-filter.ts），列表/total 与统计行同口径。
  */
 export function queryTasks(
   db: DatabaseSync,

@@ -17,9 +17,9 @@
  * host 与浏览器同机同 TZ 时两者一致；不一致时面板下钻筛选以浏览器本地日
  * 为准，点统计行仍把主机生成的 dayStart 转成同地日历的日期串（fmtDateInput）。
  *
- * 本文件 host 侧只用 fmtDateInput（stats 锚点 → 日期串）与 parseDateInput
- * （API 参数校验共用 parseDateParts），client 侧全部导出；不引 react、
- * 不碰 DOM，tsdown client/host 两个构建目标都能打。
+ * 本文件**仅 client 使用**（panel/date-filter 经 format.ts 重导出；host 侧
+ * 对 dayStart/dayEnd 只做整数校验、不解析日期串，不走本文件）。不引 react、
+ * 不碰 DOM，tsdown 构建目标都能打。
  */
 
 /** 补零到两位。 */
@@ -47,7 +47,7 @@ export function parseDateInput(s: string): number | null {
 }
 
 /**
- * `YYYY-MM-DD` 的严格解析（parseDateInput / routes 参数校验共用）：
+ * `YYYY-MM-DD` 的严格解析（parseDateInput 内部；导出供测试直接打）：
  * 必须是 4 位年-2 位月-2 位日、月 1–12、日 1–31，且是真实日历日
  * （2026-02-30 之类 roll-over 后对不上的拒绝）。不合法返回 null。
  */

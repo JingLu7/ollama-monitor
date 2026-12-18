@@ -57,7 +57,7 @@ export function dayStart(ts: number): number {
 // 任务列表（panel）与异常清单（anomaly-list）共用同一份工具。
 export { fmtDateInput, parseDateInput, nextDayStart } from '../dates.ts';
 export type { DayFilterWindow } from './date-filter.ts';
-export { buildDayFilterWindow } from './date-filter.ts';
+export { buildDayFilterWindow, buildDrillQueryParams } from './date-filter.ts';
 
 /** Normalize API booleans/ints to 1/0/null for === comparisons. */
 export function tri(v: boolean | number | null | undefined): number | null {

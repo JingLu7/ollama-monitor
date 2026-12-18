@@ -521,7 +521,10 @@ export function parseListParams(searchParams: URLSearchParams, versioned: boolea
 
   // issue #5：时间窗列切换（start=按开始时间【默认，原语义】/ end=按完成
   // 时间）。统计 days 按 end_ts 归天，跨午夜任务从统计下钻用 end 才能与
-  // 统计计数对齐。v1 严格：非 start/end → 400；旧路径宽松：缺省/非法值都
+  // 统计计数对齐。注意 end 不排除 stale（stale 有 end_ts）：要与统计
+  // computeStats（status='completed'）计数对齐须另带 status=completed，
+  // 面板下钻即如此（src/client/date-filter.ts buildDrillQueryParams）。
+  // v1 严格：非 start/end → 400；旧路径宽松：缺省/非法值都
   // 归默认 start（与旧路径「未知参数忽略」现状一致，不破坏既有消费方）。
   let timeBy: 'start' | 'end' = 'start'
   if (rawTimeBy !== null) {

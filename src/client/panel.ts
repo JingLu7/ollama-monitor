@@ -9,7 +9,7 @@
  * 已落地（client.js:364/408/454/551），连修复一起搬（1.44 协调口径）。
  */
 import * as React from 'react'
-import { fmtNum, fmtDuration, fmtMiB, fmtTime, fmtDate, dayStart, fmtDateInput, buildDayFilterWindow, tri } from './format.ts'
+import { fmtNum, fmtDuration, fmtMiB, fmtTime, fmtDate, dayStart, fmtDateInput, buildDayFilterWindow, buildDrillQueryParams, tri } from './format.ts'
 import { journalWarning } from './journal-warning.ts'
 import { DetailView } from './detail.ts'
 import { AnomalyList } from './anomaly-list.ts'
@@ -211,9 +211,14 @@ export function OllamaMonitorPanel() {
       if (win.dayEnd !== undefined) params.set('dayEnd', String(win.dayEnd));
       // issue #5：统计下钻（点日行）时窗口按完成时间（end_ts）过滤，与
       // 统计 days 按 end_ts 归天对齐——跨午夜任务从统计下钻能对上计数；
+      // 同时带 status=completed 与 computeStats 过滤同口径（审查修复：
+      // stale 中断任务有 endTs 但不计入统计，只切 timeBy=end 会让下钻
+      // 比统计行多出「中断」任务）。判定收口 buildDrillQueryParams。
       // 普通筛选（今天/近7天/自定义手选）不带 timeBy，保留列表默认语义。
-      if (statsDrillDayStart !== null && win.dayStart === statsDrillDayStart) {
-        params.set('timeBy', 'end');
+      const drill = buildDrillQueryParams(win, statsDrillDayStart);
+      if (drill !== null) {
+        params.set('timeBy', drill.timeBy);
+        params.set('status', drill.status);
       }
       fetch(`${API_LIST}?${params}`, { cache: 'no-store' })
         .then(r => r.ok ? r.json() : null)
@@ -259,15 +264,29 @@ export function OllamaMonitorPanel() {
   }, [filter]);
 
   // Group tasks by day for the list (must stay before any conditional return: hooks order).
+  // 下钻态（timeBy=end 生效）标记：分组按 endTs 而非 startTs——否则跨午夜
+  // 任务（D-1 日 23:00 开始、D 日 01:00 结束）会挂在「D-1 日」分组头下，
+  // 与点进来的 D 日行矛盾（审查低风险 2；纯展示错位，计数不受影响）。
+  // 判定与轮询 effect 同一函数（buildDrillQueryParams + buildDayFilterWindow），
+  // 两处不漂移。锚点只在点日行（custom）时置位、手改筛选即清除，非 custom
+  // 下锚点恒 null → 本值恒 false，与轮询判定一致。
+  const drillEnd = React.useMemo(() => {
+    if (statsDrillDayStart === null) return false;
+    const w = buildDayFilterWindow(filter, customRange, Date.now());
+    return buildDrillQueryParams(w, statsDrillDayStart) !== null;
+  }, [statsDrillDayStart, filter, customRange]);
+
   const groupedTasks = React.useMemo(() => {
     const groups = new Map<number, ApiTaskClient[]>();
     for (const task of tasks) {
-      const ds = dayStart(task.startTs);
+      // 下钻态按 endTs 分组（查询列同口径）；endTs 为 NULL 的行理论上进不了
+      // timeBy=end 窗口（SQL NULL 比较排除），防御回退 startTs 不丢行。
+      const ds = dayStart(drillEnd && task.endTs !== null ? task.endTs : task.startTs);
       if (!groups.has(ds)) groups.set(ds, []);
       groups.get(ds)!.push(task);
     }
     return [...groups.entries()].sort((a, b) => b[0] - a[0]);
-  }, [tasks]);
+  }, [tasks, drillEnd]);
 
   // Detail view（2026-12-17 修复：不再整页替换，中列显示详情、左右列保留）
 
