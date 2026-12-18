@@ -14,6 +14,7 @@ import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { OllamaMonitor, dispatchRoute } from '../src/host/service.ts'
 import { upsertTask, queryTasks } from '../src/store.ts'
+import { parseListParams } from '../src/host/routes.ts'
 
 const PREFIX = '/api/ollama-monitor'
 
@@ -416,5 +417,180 @@ describe('RT-PP mergeLiveProgress', () => {
     const db101 = JSON.parse(detail.text) as { task: { livePromptProgress: number | null; livePromptTokPerSec: number | null } }
     expect(db101.task.livePromptProgress).toBe(0.42)
     expect(db101.task.livePromptTokPerSec).toBe(5281.3)
+  })
+})
+// ---- RT-9 v1 严格整数校验（issue #4）----
+// 复现（issue 原文）：parseListParams(new URLSearchParams('limit=1.5&offset=2abc&dayStart=1e3'), true)
+// 返回 limit=1、offset=2、dayStart=1——parseInt 前缀截断把小数/科学计数法/
+// 尾随字符静默吞掉，客户端拿到错误时间窗和分页无法察觉。修法：完整十进制
+// 字符串校验 + Number.isSafeInteger；逐字段单独传非法值，断言 400 + 对应字段
+// 错误（错误在 SQL 执行前抛出 → 不进 SQL，200 结构对照即证）。
+// 非法输入集：1.5（小数）、2abc（尾随字符）、1e3（科学计数法）、空串（缺省
+// 与空串区分）、9007199254740993（超安全整数，精度已漂移）。
+
+describe('RT-9 v1 严格整数校验（issue #4）', () => {
+  // 非法输入 × 字段矩阵：单参数单独传，断言 400 + 对应字段错误。
+  const badInputs = ['1.5', '2abc', '1e3', '', '9007199254740993']
+
+  it('/v1/tasks：limit/offset/dayStart/dayEnd 逐字段 400，不进 SQL', async () => {
+    for (const bad of badInputs) {
+      for (const [field, expectErr] of [
+        ['limit', 'invalid limit'],
+        ['offset', 'invalid offset'],
+        ['dayStart', 'invalid dayStart'],
+        ['dayEnd', 'invalid dayEnd'],
+      ] as const) {
+        const r = await req(`${PREFIX}/v1/tasks?${field}=${bad}`)
+        expect(r.status, `${field}=${bad}`).toBe(400)
+        expect(r.body, `${field}=${bad}`).toEqual({ error: expectErr })
+      }
+    }
+    // 合法对照：offset=0 全量 200（非法值不进 SQL 的旁证——同库同数据，
+    // 仅把非法值换成 0 即恢复正常）。
+    const ok = await req(`${PREFIX}/v1/tasks?limit=100&offset=0&dayStart=${T3}&dayEnd=${NOW0}`)
+    expect(ok.status).toBe(200)
+    expect((ok.body as { tasks: unknown[] }).tasks.length).toBe(3)
+  })
+
+  it('/v1/tasks 直接调用：issue 复现参数不再静默截断', () => {
+    // 复现参数三字段同传（原实测 limit=1、offset=2、dayStart=1）→ v1 抛 Error。
+    expect(() => parseListParams(new URLSearchParams('limit=1.5&offset=2abc&dayStart=1e3'), true))
+      .toThrow('invalid limit')
+    // 逐字段单传逐一断言（任一字段非法即抛，不依赖字段顺序）。
+    expect(() => parseListParams(new URLSearchParams('limit=1.5'), true)).toThrow('invalid limit')
+    expect(() => parseListParams(new URLSearchParams('offset=2abc'), true)).toThrow('invalid offset')
+    expect(() => parseListParams(new URLSearchParams('dayStart=1e3'), true)).toThrow('invalid dayStart')
+    // 合法参数（含边界）不抛。
+    expect(() => parseListParams(new URLSearchParams('limit=1&offset=0&dayStart=1'), true)).not.toThrow()
+  })
+
+  it('/v1/tasks：offset=0、limit=1、limit=1001、缺省、合法时间戳行为不变', async () => {
+    // limit=1 → 只取 1 条；offset=0 → 从头取（上限行为不变）。
+    const l1 = await req(`${PREFIX}/v1/tasks?limit=1&offset=0`)
+    expect(l1.status).toBe(200)
+    expect((l1.body as { tasks: unknown[] }).tasks.length).toBe(1)
+    // 缺省 limit=100/offset=0 → 全量 3 条。
+    const def = await req(`${PREFIX}/v1/tasks`)
+    expect(def.status).toBe(200)
+    expect((def.body as { tasks: unknown[] }).tasks.length).toBe(3)
+    // limit=1001 → clamp 到 1000（合法超限截断规则保留），200 全量。
+    const clamp = await req(`${PREFIX}/v1/tasks?limit=1001`)
+    expect(clamp.status).toBe(200)
+    expect((clamp.body as { tasks: unknown[] }).tasks.length).toBe(3)
+    expect((clamp.body as { total: number }).total).toBe(3)
+    // 合法时间戳（真实过去毫秒）正常过滤：dayStart=T2 命中 T2/T1 两条。
+    const win = await req(`${PREFIX}/v1/tasks?dayStart=${T2}`)
+    expect(win.status).toBe(200)
+    expect((win.body as { tasks: { taskId: number }[] }).tasks.map(t => t.taskId).sort()).toEqual([101, 102])
+    // dayEnd 开区间：dayEnd=T2 排除 start_ts ≥ T2（101/102），只剩 103。
+    const open = await req(`${PREFIX}/v1/tasks?dayEnd=${T2}`)
+    expect(open.status).toBe(200)
+    expect((open.body as { tasks: { taskId: number }[] }).tasks.map(t => t.taskId).sort()).toEqual([103])
+    // 合法负数 offset 拒绝口径不变（-1 → 400，RT-4 既有断言的补强）。
+    const neg = await req(`${PREFIX}/v1/tasks?offset=-1`)
+    expect(neg.status).toBe(400)
+  })
+
+  it('/v1/tasks 旧路径宽松现状不变（limit=1.5 仍前缀截断、abc 仍 500）', async () => {
+    // 旧路径验收口径 1：不收紧（《06》旧路径维持宽松现状）。
+    const r1 = await req(`${PREFIX}/tasks?limit=1.5`)
+    expect(r1.status).toBe(200) // parseInt 前缀截断成 1 → 合法查询（现状）
+    expect((r1.body as { tasks: unknown[] }).tasks.length).toBe(1)
+    const r2 = await req(`${PREFIX}/tasks?limit=abc`)
+    expect(r2.status).toBe(500) // NaN 进 SQL（现状基线，RT-5 已断言，此处复证）
+  })
+
+  it('/v1/anomalies：limit/offset/dayStart/dayEnd 逐字段 400', async () => {
+    for (const bad of badInputs) {
+      for (const [field, expectErr] of [
+        ['limit', 'invalid limit'],
+        ['offset', 'invalid offset'],
+        ['dayStart', 'invalid dayStart'],
+        ['dayEnd', 'invalid dayEnd'],
+      ] as const) {
+        const r = await req(`${PREFIX}/v1/anomalies?${field}=${bad}`)
+        expect(r.status, `${field}=${bad}`).toBe(400)
+        expect(r.body, `${field}=${bad}`).toEqual({ error: expectErr })
+      }
+    }
+    // 合法对照：limit=1/offset=0/合法时间戳 → 200（不进 SQL 旁证）。
+    const ok = await req(`${PREFIX}/v1/anomalies?limit=1&offset=0&dayStart=${T3}&dayEnd=${NOW0}`)
+    expect(ok.status).toBe(200)
+  })
+
+  it('/v1/stats/slow：limit 逐字段 400；/v1/stats/by-endpoint 时间窗逐字段 400', async () => {
+    for (const bad of badInputs) {
+      const s = await req(`${PREFIX}/v1/stats/slow?limit=${bad}`)
+      expect(s.status, `slow limit=${bad}`).toBe(400)
+      expect(s.body, `slow limit=${bad}`).toEqual({ error: 'invalid limit' })
+      const b = await req(`${PREFIX}/v1/stats/by-endpoint?dayStart=${bad}`)
+      expect(b.status, `by-endpoint dayStart=${bad}`).toBe(400)
+      expect(b.body, `by-endpoint dayStart=${bad}`).toEqual({ error: 'invalid dayStart' })
+    }
+    // 合法对照：slow 默认 limit、by-endpoint 合法窗口 → 200。
+    const okS = await req(`${PREFIX}/v1/stats/slow?limit=20&dayStart=${T3}`)
+    expect(okS.status).toBe(200)
+    const okB = await req(`${PREFIX}/v1/stats/by-endpoint?dayStart=${T3}&dayEnd=${NOW0}`)
+    expect(okB.status).toBe(200)
+  })
+
+  it('/v1/cache/peaks 与 /v1/cache/save-stats：dayStart/dayEnd 逐字段 400', async () => {
+    for (const bad of badInputs) {
+      for (const [path, field, expectErr] of [
+        [`${PREFIX}/v1/cache/peaks`, 'dayStart', 'invalid dayStart'],
+        [`${PREFIX}/v1/cache/save-stats`, 'dayStart', 'invalid dayStart'],
+      ] as const) {
+        const r = await req(`${path}?${field}=${bad}`)
+        expect(r.status, `${path} ${field}=${bad}`).toBe(400)
+        expect(r.body, `${path} ${field}=${bad}`).toEqual({ error: expectErr })
+      }
+    }
+    // 合法对照（dayStart 必填）：合法毫秒 → 200。
+    const ok1 = await req(`${PREFIX}/v1/cache/peaks?dayStart=${T3}`)
+    expect(ok1.status).toBe(200)
+    const ok2 = await req(`${PREFIX}/v1/cache/save-stats?dayStart=${T3}&dayEnd=${NOW0}`)
+    expect(ok2.status).toBe(200)
+  })
+
+  it('/v1/cache/peaks：dayStart 缺省仍 400 required（缺省与空串区分，不被空串 400 吞掉）', async () => {
+    // 不传 dayStart → 先过空值判断抛 'dayStart required'（非 invalid dayStart）。
+    const missing = await req(`${PREFIX}/v1/cache/peaks`)
+    expect(missing.status).toBe(400)
+    expect(missing.body).toEqual({ error: 'dayStart required' })
+    // 空串 → 严格校验抛 invalid dayStart（区分于缺省）。
+    const empty = await req(`${PREFIX}/v1/cache/peaks?dayStart=`)
+    expect(empty.status).toBe(400)
+    expect(empty.body).toEqual({ error: 'invalid dayStart' })
+  })
+
+  it('/v1/metrics：dayStart/dayEnd 逐字段 400（metric 枚举不回归）', async () => {
+    for (const bad of badInputs) {
+      for (const field of ['dayStart', 'dayEnd'] as const) {
+        const r = await req(`${PREFIX}/v1/metrics?metric=memory&${field}=${bad}`)
+        expect(r.status, `metrics ${field}=${bad}`).toBe(400)
+        expect(r.body, `metrics ${field}=${bad}`).toEqual({ error: `invalid ${field}` })
+      }
+    }
+    // 合法对照：合法窗口 → 200（空点集也是 200）。
+    const ok = await req(`${PREFIX}/v1/metrics?metric=memory&dayStart=${T3}&dayEnd=${NOW0}`)
+    expect(ok.status).toBe(200)
+  })
+
+  it('/gpu/history（旧路径但严格 400 语义）：gpu/limit/dayStart/dayEnd 逐字段 400', async () => {
+    for (const bad of badInputs) {
+      for (const [field, expectErr] of [
+        ['gpu', 'invalid gpu'],
+        ['limit', 'invalid limit'],
+        ['dayStart', 'invalid dayStart'],
+        ['dayEnd', 'invalid dayEnd'],
+      ] as const) {
+        const r = await req(`${PREFIX}/gpu/history?${field}=${bad}`)
+        expect(r.status, `${field}=${bad}`).toBe(400)
+        expect(r.body, `${field}=${bad}`).toEqual({ error: expectErr })
+      }
+    }
+    // 合法对照：gpu=0 缺省 + 合法窗口 + limit → 200。
+    const ok = await req(`${PREFIX}/gpu/history?gpu=0&dayStart=${T3}&dayEnd=${NOW0}&limit=10`)
+    expect(ok.status).toBe(200)
   })
 })
