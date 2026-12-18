@@ -595,10 +595,15 @@ export function insertRawLine(db: DatabaseSync, taskId: number, ts: number | nul
  * Query tasks with optional filters.
  *
  * 排序（issue #7）：`ORDER BY start_ts DESC, task_id DESC`——task_id 是主键
- * （每行唯一），作平手裁决键让相同 start_ts 的行有确定次序：轮询期间新增任务
- * 不再破坏分页（新行若 start_ts 更早只会排在后面，不会把已读过的行挤出
- * 窗口；平手行按 task_id 降序与整体 start_ts 降序同向）。idx_tasks_start_ts
- * 单列索引对平手裁决的少量行排序开销可忽略，不加新索引。
+ * （每行唯一），作平手裁决键让相同 start_ts 的行有确定次序：相同 start_ts
+ * 的行次序确定，翻页不重不漏（平手行按 task_id 降序与整体 start_ts 降序
+ * 同向）。idx_tasks_start_ts 单列索引对平手裁决的少量行排序开销可忽略，
+ * 不加新索引。
+ * 口径说明：此排序只保证「同一数据集内次序确定」，不保证轮询刷新期间
+ * 列表窗口不漂移——upsertTask 的 ON CONFLICT 会覆盖 start_ts（task-start
+ * 分支把已存在任务的 startTs 刷成 event.ts），已读行可能被上移的行挤出
+ * 窗口造成短暂重叠/顺序变化，下个轮询周期收敛，client 端 mergeTasks
+ * 去重兜住重复（不是数据丢失）。
  */
 export function queryTasks(
   db: DatabaseSync,

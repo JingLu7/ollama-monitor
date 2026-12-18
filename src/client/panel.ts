@@ -20,7 +20,7 @@ import { S, type ApiTaskClient, type StatsClient } from './styles.ts'
 // issue #7：列表分页/轮询状态机纯逻辑（无 React 依赖，test/issue7-list-pagination.test.ts 直测）。
 import {
   PAGE_SIZE, RequestSeq, applyListOutcome, derivePagination, fmtFreshnessWarning, fmtLoadedCount,
-  initialFreshness, listFilterParams, mergeTasks,
+  initialFreshness, isLoadMoreCurrent, listFilterParams, mergeTasks,
   type ListFreshness, type PaginationState, type TasksListResponseClient,
 } from './list-state.ts'
 
@@ -195,7 +195,9 @@ export function OllamaMonitorPanel() {
   //    （PAGE_SIZE=200 一页，load-more 按 offset 追加、按 taskId 去重）；
   // ② 乱序防护：RequestSeq 单调序号，只有最新请求的响应允许落地
   //    （第 1 轮慢响应 3s 不会覆盖第 2 轮 2.1s 的结果）；切换筛选
-  //    abort 在途请求（AbortController）+ 分页重置；
+  //    abort 在途请求（AbortController）+ 分页重置。轮询与加载更多
+  //    各走独立闸门（review 修复）：共用闸门时轮询 2s 一轮的领号会
+  //    作废慢于一个轮询周期的 loadMore 响应，整页静默丢失；
   // ③ 过期可见：非 2xx/异常不再静默——保留旧数据 + applyListOutcome
   //    状态机置 stale/failedNoData，提示条显示上次成功时间与连续失败
   //    次数；恢复成功自动消除（状态只前进不回退）。
@@ -205,6 +207,14 @@ export function OllamaMonitorPanel() {
   const [nowTs, setNowTs] = React.useState<number>(() => Date.now());
   // 跨渲染稳定：序号闸门与在途请求控制器（筛选切换/卸载时 abort）。
   const seqRef = React.useRef(new RequestSeq());
+  // review 修复：loadMore 独立闸门。与轮询共用闸门时，loadMore 领号后下一轮
+  // 轮询（2s）就领了更大号，慢于一个轮询周期的 loadMore 响应回来即被作废
+  // ——整页静默丢失、按钮点了没反应。独立闸门后轮询领号不再作废在途
+  // loadMore；筛选切换/卸载经 invalidate 作废（loadMoreEpochRef 同步 +1）。
+  const moreSeqRef = React.useRef(new RequestSeq());
+  // loadMore 代际戳：点击时快照当前 epoch，响应回来时不等则说明期间筛选
+  // 切换/卸载过（cleanup 已 invalidate），该页属于旧筛选 → 丢弃。
+  const loadMoreEpochRef = React.useRef(0);
   const listAbortRef = React.useRef<AbortController | null>(null);
   // 分页深度（已加载到第几页；0 = 只加载了第一页）。轮询刷新只刷第一页，
   // 更深页保持用户已加载的内容（mergeTasks 去重合并）。
@@ -282,6 +292,10 @@ export function OllamaMonitorPanel() {
   // 混排会串天；分页与「已加载」计数一并清零（在途请求由上方 effect cleanup
   // abort + 序号作废兜底）。
   React.useEffect(() => {
+    // review 修复：loadMore 闸门与代际同步作废——在途「加载更多」属于旧筛选，
+    // 其响应不得落地（响应侧以 epoch 不等丢弃，这里 invalidate 双保险）。
+    loadMoreEpochRef.current += 1;
+    moreSeqRef.current.invalidate();
     pagesLoadedRef.current = 0;
     tasksRef.current = [];
     setTasks([]);
@@ -297,15 +311,20 @@ export function OllamaMonitorPanel() {
     const params = listFilterParams(filter, customRange, Date.now());
     params.set('limit', String(PAGE_SIZE));
     params.set('offset', String(nextOffset));
-    const seq = seqRef.current.next();
+    // review 修复：loadMore 走独立闸门（moreSeqRef），不占轮询序号——
+    // 轮询每 2s 领号不再作废在途 loadMore（慢响应整页丢失的根因）。
+    const seq = moreSeqRef.current.next();
+    const epoch = loadMoreEpochRef.current;
     void fetch(`${API_LIST}?${params}`, { cache: 'no-store' })
       .then(r => {
         if (!r.ok) throw new Error(`list http ${r.status}`);
         return r.json() as Promise<TasksListResponseClient>;
       })
       .then((d) => {
-        // 序号闸门：加载更多期间用户又切了筛选/轮询发了新请求 → 丢弃。
-        if (!seqRef.current.isCurrent(seq)) return;
+        // 双重校验（isLoadMoreCurrent 纯函数，测试直测）：① 独立闸门内
+        // 仍是最新 loadMore（并发点击去重）；② epoch 未变（筛选切换/卸载
+        // 过 → 该页属于旧筛选，丢弃）。轮询领号不再影响此判定。
+        if (!isLoadMoreCurrent(moreSeqRef.current.isCurrent(seq), epoch, loadMoreEpochRef.current)) return;
         const page = d.tasks ?? [];
         // 下一页都比已加载旧：已加载在前、下一页补后（taskId 去重）。
         const merged = mergeTasks(tasksRef.current, page);
@@ -315,7 +334,7 @@ export function OllamaMonitorPanel() {
         setFreshness(f => applyListOutcome(f, { kind: 'ok', now: Date.now() }));
       })
       .catch(() => {
-        if (!seqRef.current.isCurrent(seq)) return;
+        if (!isLoadMoreCurrent(moreSeqRef.current.isCurrent(seq), epoch, loadMoreEpochRef.current)) return;
         setFreshness(f => applyListOutcome(f, { kind: 'fail', now: Date.now() }));
       })
       .finally(() => setLoadMoreInFlight(false));

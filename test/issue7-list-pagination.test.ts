@@ -16,7 +16,7 @@ import { dispatchRoute } from '../src/host/routes.ts'
 import type { TaskRow } from '../src/types.ts'
 import {
   PAGE_SIZE, RequestSeq, applyListOutcome, derivePagination, fmtFreshnessWarning, fmtLoadedCount,
-  initialFreshness, listFilterParams, mergeTasks, type TasksListResponseClient,
+  initialFreshness, isLoadMoreCurrent, listFilterParams, mergeTasks, type TasksListResponseClient,
 } from '../src/client/list-state.ts'
 import type { ApiTaskClient } from '../src/client/styles.ts'
 
@@ -277,6 +277,39 @@ describe('I7-5 乱序防护（RequestSeq 序号闸门）', () => {
     expect(seq.isCurrent(b)).toBe(false)
     const c = seq.next()
     expect(seq.isCurrent(c)).toBe(true)
+  })
+
+  it('review 修复：loadMore 独立闸门——轮询领号不作废在途 loadMore（慢响应仍落地）', () => {
+    // 面板形态：轮询与 loadMore 各持一个 RequestSeq。
+    const pollSeq = new RequestSeq()
+    const moreSeq = new RequestSeq()
+    // t=0 用户点加载更多，loadMore 领号（独立闸门）。
+    const lm = moreSeq.next()
+    // t=2s 轮询 tick 领号（旧实现共用闸门时这里会作废 lm）。
+    pollSeq.next()
+    pollSeq.next() // 轮询持续进行……
+    // t=2.5s loadMore 慢响应回来：独立闸门内仍是最新 → 落地（不整页丢失）。
+    expect(moreSeq.isCurrent(lm)).toBe(true)
+    expect(isLoadMoreCurrent(moreSeq.isCurrent(lm), 0, 0)).toBe(true)
+  })
+
+  it('review 修复：筛选切换（epoch +1 / invalidate）后在途 loadMore 响应丢弃', () => {
+    const moreSeq = new RequestSeq()
+    const lm = moreSeq.next()
+    const clickedEpoch = 0
+    // 筛选切换：cleanup 语义 = invalidate + epoch +1。
+    moreSeq.invalidate()
+    const epochAfterSwitch = clickedEpoch + 1
+    expect(moreSeq.isCurrent(lm)).toBe(false)
+    expect(isLoadMoreCurrent(moreSeq.isCurrent(lm), clickedEpoch, epochAfterSwitch)).toBe(false)
+  })
+
+  it('review 修复：并发 loadMore 只有最新一次落地（闸门去重）', () => {
+    const moreSeq = new RequestSeq()
+    const first = moreSeq.next()
+    const second = moreSeq.next()
+    expect(isLoadMoreCurrent(moreSeq.isCurrent(first), 0, 0)).toBe(false)
+    expect(isLoadMoreCurrent(moreSeq.isCurrent(second), 0, 0)).toBe(true)
   })
 })
 

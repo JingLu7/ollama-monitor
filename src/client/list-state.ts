@@ -14,6 +14,10 @@
  *   可能有新写入），展示文案不得硬断言相等。
  * - 轮询序号：单调递增 reqId，只有最新请求的响应允许落地（乱序防护）；
  *   筛选切换时取消在途请求（AbortController）并重置分页。
+ *   「加载更多」走独立闸门（review 修复）：它与轮询共用闸门时，领号后
+ *   下一轮轮询（2s）就领了更大号，慢于一个轮询周期的 loadMore 响应回来
+ *   即被作废——整页静默丢失、按钮点了没反应。独立闸门后轮询领号不再
+ *   作废在途 loadMore，只有筛选切换/卸载（invalidate）才作废。
  * - 过期状态机：失败（非 2xx/网络异常）保留旧数据 + 记失败，可见过期
  *   提示；恢复成功后提示自动消除、上次成功时间刷新。状态只前进不回退
  *   （stale 期间任何失败不会把「过期」清掉）。
@@ -116,6 +120,20 @@ export class RequestSeq {
   isCurrent(id: number): boolean { return id === this.#latest }
   /** 作废全部在途响应（不推荐——会让所有已领号响应失效；筛选切换用 abort+重置）。 */
   invalidate(): void { this.#latest += 1 }
+}
+
+/**
+ * loadMore 响应是否允许落地（review 修复的纯函数形态，panel 与测试共用）。
+ * 两个条件：
+ * ① 该 loadMore 仍是独立闸门（moreSeqRef）里的最新一次——并发点击去重；
+ * ② 代际戳未变——点击时快照的 epoch 与当前一致。轮询每 2s 领号（走
+ *    seqRef 轮询闸门）不再影响此判定：旧实现共用闸门时，loadMore 领号后
+ *    下一轮轮询领更大号，慢于一个轮询周期的响应回来 isCurrent=false 被
+ *    静默丢弃（整页丢失、按钮无反应）。epoch 由筛选切换/卸载 +1，保证
+ *    旧筛选的在途 loadMore 响应不落地（混排会串天）。
+ */
+export function isLoadMoreCurrent(seqCurrent: boolean, clickedEpoch: number, currentEpoch: number): boolean {
+  return seqCurrent && clickedEpoch === currentEpoch
 }
 
 // ===== 过期/恢复状态机 =====
