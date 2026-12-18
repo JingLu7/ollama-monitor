@@ -230,7 +230,7 @@ describe('AT-5 匹配成功落 task_raw', () => {
     const s = fresh('at5.sqlite')
     feed(s, taskStartLine(104, T0))
     feed(s, releaseLine(104, T0 + 5 * 1000))
-    // GIN 行到达：匹配到 104（getMostRecentActiveTask 120s 窗）。
+    // GIN 行到达：匹配到 104（matchHttpCandidate release 候选集，issue #12）。
     feed(s, ginLine(T0 + 5 * 1000, 200, '3.20s', '192.168.10.239', 'POST', '/v1/chat/completions'))
     // task_raw 落 104 名下（含这条 GIN 行）。
     const raw = getRawLines(s.db, 104)
@@ -273,7 +273,7 @@ describe('AT-6 单任务回归', () => {
 // ---- AT-7 fixture 用例 (a)：两任务 release + GIN 交错各归各 ----
 
 describe('AT-7 fixture (a) 两任务 GIN 交错', () => {
-  it('止血批现状行为固化', () => {
+  it('release 候选集 + 时长核对各归各', () => {
     const s = fresh('at7.sqlite')
     // 任务 900001（A）：task-start→release（T0）。
     feed(s, taskStartLine(900001, T0))
@@ -281,24 +281,199 @@ describe('AT-7 fixture (a) 两任务 GIN 交错', () => {
     // 任务 900002（B）：task-start（T0+6s）→release（T0+9s）。
     feed(s, taskStartLine(900002, T0 + 6 * 1000))
     feed(s, releaseLine(900002, T0 + 9 * 1000, 3400))
-    // GIN 交错到达：B 的 GIN（T0+9s，/api/chat 12.30s）先到匹配集合；
-    // A 的 GIN（T0+9s，/v1/chat/completions 4.48s）后到。
+    // GIN 交错到达：B 的 GIN（T0+9s，/api/chat 12.30s）先到；A 的 GIN
+    // （T0+9s，/v1/chat/completions 4.48s）后到。此刻两任务都在候选集，
+    // 首条 GIN 到达时多候选——按 GIN 时长核对：12.30s 对 B 的时长
+    // （T0+9s − T0+6s = 3s）差 9.3s，对 A 的时长（T0+5s − T0 = 5s）差
+    // 7.3s → 归 A（issue #12：不再按 start_ts 最大抢给 B）。
     feed(s, ginLine(T0 + 9 * 1000, 200, '12.30s', '127.0.0.1', 'POST', '/api/chat'))
+    // 第二条 GIN：A 已被消费出候选集，只剩 B → 归 B。
     feed(s, ginLine(T0 + 9 * 1000, 200, '4.48s', '192.168.10.239', 'POST', '/v1/chat/completions'))
 
     const taskA = s.tasks.get(900001)!
     const taskB = s.tasks.get(900002)!
-    // 现状行为：匹配规则按 start_ts 最大 → 两条 GIN 都落 B（B start_ts 更大）。
-    // A 的 http_* 不被填（止血批不解决并发错配，精确化批 B-1 才归回 A）。
-    expect(taskA.httpSeconds).toBe(null)
-    // B 挂上最后一条 GIN 的值（覆盖写语义，B3 产品语义：一任务一 HTTP）。
+    // 各归各：12.30s /api/chat → A，4.48s → B。
+    expect(taskA.httpSeconds).toBe(12.3)
+    expect(taskA.httpStatus).toBe(200)
+    expect(taskA.httpPath).toBe('/api/chat')
     expect(taskB.httpSeconds).toBe(4.48)
     expect(taskB.httpStatus).toBe(200)
-    // 原始日志不串：两条 GIN 行都按匹配结果落 B 名下（A-2）。
+    // 原始日志不串：各按匹配结果落各自名下（A-2）。
     const rawB = getRawLines(s.db, 900002)
-    expect(rawB.some(r => r.line.includes('/api/chat'))).toBe(true)
     expect(rawB.some(r => r.line.includes('/v1/chat/completions'))).toBe(true)
     const rawA = getRawLines(s.db, 900001)
-    expect(rawA.some(r => r.line.includes('[GIN]'))).toBe(false)
+    expect(rawA.some(r => r.line.includes('/api/chat'))).toBe(true)
+    // 两条 GIN 都消费后候选集清空。
+    expect(s.httpCandidates.size).toBe(0)
+  })
+})
+// ---- issue #12 验收（HA 系列）：HTTP 归属改 release 候选集匹配 ----
+// 用例对应 issue #12「建议及验收」：181 秒长推理、两任务交错、重复 GIN、
+// 迟到 5xx、无候选、大量历史任务、歧义保留未归属。
+
+describe('HA-1 issue #12 复现：长推理 release 后 1s GIN 准确归属', () => {
+  it('10:00:00 开始、10:03:00 release、10:03:01 GIN 200/3m1s/POST /api/chat', () => {
+    const s = fresh('ha1.sqlite')
+    // 旧规则（start_ts 120s 窗）在此丢失归属：release 仅过 1s、开始已 3 分钟前。
+    feed(s, taskStartLine(7, T0))
+    feed(s, releaseLine(7, T0 + 3 * 60 * 1000, 1500))
+    feed(s, ginLine(T0 + 3 * 60 * 1000 + 1000, 200, '3m1s', '192.168.10.239', 'POST', '/api/chat'))
+
+    const task = s.tasks.get(7)!
+    expect(task.httpStatus).toBe(200)
+    expect(task.httpSeconds).toBe(181)
+    expect(task.httpPath).toBe('/api/chat')
+    expect(task.httpMethod).toBe('POST')
+    expect(task.endpoint).toBe('/api/chat')
+    // 匹配成功即消费：候选集清空。
+    expect(s.httpCandidates.size).toBe(0)
+    // GIN 原始行按匹配结果落任务名下。
+    const raw = getRawLines(s.db, 7)
+    expect(raw.some(r => r.line.includes('[GIN]'))).toBe(true)
+  })
+})
+
+describe('HA-2 两任务交错：较新任务不抢占较早任务的响应', () => {
+  it('release 先后的两条 GIN 各归各，不被 start_ts 最大者抢走', () => {
+    const s = fresh('ha2.sqlite')
+    // A：T0 开始，T0+10s release；B：T0+12s 开始，T0+20s release。
+    feed(s, taskStartLine(201, T0))
+    feed(s, releaseLine(201, T0 + 10 * 1000))
+    feed(s, taskStartLine(202, T0 + 12 * 1000))
+    feed(s, releaseLine(202, T0 + 20 * 1000))
+    // A 的 GIN 先到（B 仍在候选集外——未 release）：单候选 → 归 A。
+    feed(s, ginLine(T0 + 11 * 1000, 200, '10.00s', '192.168.10.239', 'POST', '/api/chat'))
+    // B 的 GIN 后到：候选集只剩 B → 归 B。
+    feed(s, ginLine(T0 + 21 * 1000, 200, '8.00s', '192.168.10.239', 'POST', '/api/chat'))
+
+    const taskA = s.tasks.get(201)!
+    const taskB = s.tasks.get(202)!
+    expect(taskA.httpSeconds).toBe(10)
+    expect(taskA.httpPath).toBe('/api/chat')
+    expect(taskB.httpSeconds).toBe(8)
+    expect(s.httpCandidates.size).toBe(0)
+  })
+})
+
+describe('HA-3 重复 GIN：已挂字段不被覆盖', () => {
+  it('journal 重放/重复 GIN 行不二次归属、不覆盖旧值', () => {
+    const s = fresh('ha3.sqlite')
+    feed(s, taskStartLine(301, T0))
+    feed(s, releaseLine(301, T0 + 5 * 1000))
+    const gin = ginLine(T0 + 5 * 1000, 200, '3.20s', '192.168.10.239', 'POST', '/v1/chat/completions')
+    feed(s, gin)
+    const task = s.tasks.get(301)!
+    expect(task.httpSeconds).toBe(3.2)
+    // 重复 GIN（journal 重放）：候选已消费 → 无归属，旧值不被覆盖。
+    feed(s, gin)
+    expect(task.httpSeconds).toBe(3.2)
+    expect(task.httpStatus).toBe(200)
+    expect(s.httpCandidates.size).toBe(0)
+  })
+})
+
+describe('HA-4 迟到 5xx：窗内归属、窗外无归属', () => {
+  it('release 后 30s 内的 5xx 挂任务，超窗落无归属哨兵', () => {
+    const s = fresh('ha4.sqlite')
+    feed(s, taskStartLine(401, T0))
+    feed(s, releaseLine(401, T0 + 5 * 1000))
+    // 迟到 500：release 后 20s（30s 窗内）→ 归 401。
+    feed(s, ginLine(T0 + 25 * 1000, 500, '1.00s', '192.0.2.100', 'POST', '/v1/chat/completions'))
+    const task = s.tasks.get(401)!
+    expect(task.httpStatus).toBe(500)
+    // 另一任务 + 超窗 5xx：release 后 45s 到达 → 窗外无候选，不归属。
+    feed(s, taskStartLine(402, T0 + 30 * 1000))
+    feed(s, releaseLine(402, T0 + 32 * 1000))
+    feed(s, ginLine(T0 + 77 * 1000, 502, '2.00s', '192.0.2.101', 'POST', '/api/chat'))
+    const task402 = s.tasks.get(402)!
+    expect(task402.httpStatus).toBe(null)
+    // 超窗候选被懒淘汰：402 已不在候选集。
+    expect(s.httpCandidates.has(402)).toBe(false)
+  })
+})
+
+describe('HA-5 无候选：GIN 先行不建任务、不归属', () => {
+  it('无任何任务时推理 GIN 行只被丢弃（无主行诚实丢弃）', () => {
+    const s = fresh('ha5.sqlite')
+    feed(s, ginLine(T0, 200, '1.00s', '192.168.10.239', 'POST', '/v1/chat/completions'))
+    // 不建任务、不落库。
+    const count = s.db.prepare('SELECT COUNT(*) AS c FROM tasks').get() as { c: number }
+    expect(count.c).toBe(0)
+    expect(s.httpCandidates.size).toBe(0)
+  })
+})
+
+describe('HA-6 大量历史任务：候选集规模只随近期流量', () => {
+  it('500 个历史任务逐条匹配消费：归属全落库、候选集不累积', () => {
+    const s = fresh('ha6.sqlite')
+    // 500 个历史任务：每个 T0+k*40s 开始、+20s release（总跨度 ~5.5h）。
+    // 逐任务交错喂 task-start→release→GIN（release 后 5s）：每条 GIN 到达时
+    // 候选集只有它自己的 release（前序已消费、后续未 release）→ 独候选
+    // 直接消费，逐条匹配（批量喂会全落时长打平→歧义不归属，测不到消费）。
+    for (let i = 0; i < 500; i++) {
+      const start = T0 + i * 40 * 1000
+      const id = 10000 + i
+      feed(s, taskStartLine(id, start))
+      feed(s, releaseLine(id, start + 20 * 1000))
+      feed(s, ginLine(start + 25 * 1000, 200, '20.00s', '192.168.10.239', 'POST', '/api/chat'))
+      // 每条 GIN 后候选集至多含当前任务的 release——规模不随历史累积。
+      expect(s.httpCandidates.size).toBeLessThanOrEqual(1)
+      const task = s.tasks.get(id)!
+      expect(task.httpStatus).toBe(200)
+      expect(task.httpSeconds).toBe(20)
+      expect(task.httpPath).toBe('/api/chat')
+    }
+    // 全部匹配消费后候选集为空。
+    expect(s.httpCandidates.size).toBe(0)
+    // 再 release 一个近期任务：候选集只有它自己——规模随近期流量。
+    const recentStart = T0 + 500 * 40 * 1000
+    feed(s, taskStartLine(20000, recentStart))
+    feed(s, releaseLine(20000, recentStart + 10 * 1000))
+    expect(s.httpCandidates.size).toBe(1)
+    expect(s.httpCandidates.has(20000)).toBe(true)
+    feed(s, ginLine(recentStart + 11 * 1000, 200, '10.00s', '192.168.10.239', 'POST', '/api/chat'))
+    expect(s.httpCandidates.size).toBe(0)
+    expect(s.tasks.get(20000)!.httpStatus).toBe(200)
+  })
+})
+
+describe('HA-7 歧义保留未归属', () => {
+  it('多候选时长核对打平 → 不猜、不消费；次条 GIN 按剩余候选归属', () => {
+    const s = fresh('ha7.sqlite')
+    // 两任务时长相同（各 5s）、release 间隔 >30s 外仍同窗？——构造：
+    // A：T0 开始 T0+5s release；B：T0+2s 开始 T0+7s release（时长同为 5s）。
+    // 两条 GIN 都在 T0+8s 前到达 → 多候选且时长核对打平 → 保留未归属。
+    feed(s, taskStartLine(701, T0))
+    feed(s, releaseLine(701, T0 + 5 * 1000))
+    feed(s, taskStartLine(702, T0 + 2 * 1000))
+    feed(s, releaseLine(702, T0 + 7 * 1000))
+    // 首条 GIN（5.00s）：两候选时长都 5s → 打平 → 未归属。
+    feed(s, ginLine(T0 + 8 * 1000, 200, '5.00s', '192.168.10.239', 'POST', '/api/chat'))
+    expect(s.tasks.get(701)!.httpStatus).toBe(null)
+    expect(s.tasks.get(702)!.httpStatus).toBe(null)
+    // 歧义不消费：两候选都还在。
+    expect(s.httpCandidates.size).toBe(2)
+    // 次条 GIN（时长 4.9s）：|4900-5000|=100 对两者同差 → 仍打平 → 未归属。
+    feed(s, ginLine(T0 + 8 * 1000 + 500, 200, '4.90s', '192.168.10.239', 'POST', '/api/chat'))
+    expect(s.tasks.get(701)!.httpStatus).toBe(null)
+    expect(s.tasks.get(702)!.httpStatus).toBe(null)
+    expect(s.httpCandidates.size).toBe(2)
+  })
+
+  it('时长可核对时唯一最小者消费，歧义解除', () => {
+    const s = fresh('ha7b.sqlite')
+    // A：T0 开始 T0+5s release（时长 5s）；B：T0+2s 开始 T0+12s release（时长 10s）。
+    feed(s, taskStartLine(711, T0))
+    feed(s, releaseLine(711, T0 + 5 * 1000))
+    feed(s, taskStartLine(712, T0 + 2 * 1000))
+    feed(s, releaseLine(712, T0 + 12 * 1000))
+    // GIN 9.8s：对 B 差 0.2s、对 A 差 4.8s → 唯一最小 → 归 B。
+    feed(s, ginLine(T0 + 13 * 1000, 200, '9.80s', '192.168.10.239', 'POST', '/api/chat'))
+    expect(s.tasks.get(712)!.httpSeconds).toBe(9.8)
+    expect(s.tasks.get(711)!.httpStatus).toBe(null)
+    // B 已消费，A 独候选 → 下一条 GIN 归 A。
+    feed(s, ginLine(T0 + 13 * 1000 + 500, 200, '5.00s', '192.168.10.239', 'POST', '/api/chat'))
+    expect(s.tasks.get(711)!.httpSeconds).toBe(5)
+    expect(s.httpCandidates.size).toBe(0)
   })
 })

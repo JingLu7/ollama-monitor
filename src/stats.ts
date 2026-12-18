@@ -266,6 +266,8 @@ export function queryByEndpoint(
 /** slow 榜 SQL 行（snake_case 列名）。 */
 type SlowSqlRow = {
   task_id: number
+  /** issue #10：上游数字 taskId（ollama 侧任务 id）。slow 榜 API 输出取此值。 */
+  ollama_task_id: number | null
   start_ts: number
   total_ms: number
   prompt_tokens: number | null
@@ -286,7 +288,7 @@ export function querySlowTasks(
   { limit, dayStart = null, dayEnd = null }: { limit: number; dayStart?: number | null; dayEnd?: number | null },
 ): SlowTask[] {
   let sql = `
-    SELECT task_id, start_ts, total_ms, prompt_tokens, decode_tok_per_sec, endpoint, truncated
+    SELECT task_id, ollama_task_id, start_ts, total_ms, prompt_tokens, decode_tok_per_sec, endpoint, truncated
     FROM tasks
     WHERE end_ts IS NOT NULL AND total_ms IS NOT NULL
   `
@@ -297,7 +299,9 @@ export function querySlowTasks(
   params.push(limit)
   const rows = db.prepare(sql).all(...params) as SlowSqlRow[]
   return rows.map(r => ({
-    taskId: r.task_id,
+    // issue #10：API 输出 taskId 取**上游 id**（ollama_task_id；旧行未回填
+    // 时 ?? task_id 兜底——迁移后恒有值）。
+    taskId: r.ollama_task_id ?? r.task_id,
     startTs: r.start_ts,
     totalMs: r.total_ms,
     promptTokens: r.prompt_tokens,

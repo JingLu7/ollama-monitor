@@ -141,8 +141,9 @@ describe('EP-3 反例：parser 失配空串 → endpoint=null', () => {
 describe('EP-4 反例：GIN 行未匹配到任务 → endpoint=null 不进分组', () => {
   it('无任务时 GIN 行不写 endpoint', () => {
     const s = fresh('ep4.sqlite')
-    // 无 task-start，直接喂推理 GIN 行：getMostRecentActiveTask 匹配不到，
-    // gin 分支 target=null，endpoint 不写（保持 getOrCreateTask 初始 null）。
+    // 无 task-start，直接喂推理 GIN 行：release 候选集空（issue #12），
+    // matchHttpCandidate 匹配不到，gin 分支 target=null，endpoint 不写
+    // （保持 getOrCreateTask 初始 null）。
     s.processLine(ginLine(T0, 200, '1.00s', '192.168.10.239', 'POST', '/v1/chat/completions'))
     // 无任务落库（GIN 行 taskId=null 且不匹配任何任务）。
     const row = getTask(s.db, 999999)
