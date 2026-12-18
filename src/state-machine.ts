@@ -48,7 +48,7 @@ export interface ApplyResult {
   /** 本行事件的任务对象（taskId 有值时；idle/gin 等无任务行为 null）。 */
   task: MemoryTask | null
   /**
-   * 原始行归属覆盖（GIN/prompt-mem 匹配成功时置为匹配任务；host 侧消费后复位）。
+   * 原始行归属覆盖（GIN/prompt-mem 匹配成功时置为匹配任务；由 service 侧归属链消费）。
    * 显式 ID 行（event.taskId 非 null，含 release）不经过本字段——service 侧
    * 归属链「event.taskId 优先 → 本字段 → currentTaskId 回退」直落（issue #11）。
    */
