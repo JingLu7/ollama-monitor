@@ -20,7 +20,9 @@ import type { TaskRow, TaskRecord, AnomalyRow, AnomalyType, MetricRow } from './
 // anomalies、10-task endpoint/model 都为此让号、不抢 4）；v5 留给 13-task 三列。
 // P2-1（13-task A-3）：v4 → v5 正式占用（tasks 表加 slot_reason/f_sim/f_keep
 // 三列，见 migrateP21SlotColumnsIfMissing）。
-const SCHEMA_VERSION = 5
+// issue #10（任务身份）：v5 → v6 正式占用（tasks 表加 ollama_task_id/source_session
+// 两列，task_id 改承载内部实例 id；见 migrateTaskInstanceColumnsIfMissing）。
+const SCHEMA_VERSION = 6
 
 /** Create or open the SQLite database. */
 export function openDatabase(dbPath: string): DatabaseSync {
@@ -51,6 +53,11 @@ export function openDatabase(dbPath: string): DatabaseSync {
   // 先例）——migrate() 只在版本落后时跑一次，老库（v4 及更早）的列补全靠本
   // 函数；SCHEMA_VERSION 已升 5，新库走 migrate() 一次到位，两条路径汇合。
   migrateP21SlotColumnsIfMissing(db)
+  // issue #10（任务身份）：v5→v6 两列（ollama_task_id/source_session）幂等兜底
+  // 每次 open 都跑——同 P2-1 先例。老库（v5 及更早）的列补全靠本函数 +
+  // migrateTaskInstancesIfMissing 重建；新库 migrate() 一次到位。
+  migrateTaskInstanceColumnsIfMissing(db)
+  migrateTaskInstancesIfMissing(db)
   // 2026-12-16：gpu_samples 表幂等建表（同 anomalies 先例，不抢版本号）。
   migrateGpuSamplesIfMissing(db)
   return db
@@ -98,6 +105,108 @@ function migrateP21SlotColumnsIfMissing(db: DatabaseSync): void {
   if (!has('slot_reason')) db.exec('ALTER TABLE tasks ADD COLUMN slot_reason TEXT')
   if (!has('f_sim')) db.exec('ALTER TABLE tasks ADD COLUMN f_sim REAL')
   if (!has('f_keep')) db.exec('ALTER TABLE tasks ADD COLUMN f_keep REAL')
+}
+
+/**
+ * issue #10（任务身份，v5→v6）：tasks 表加 ollama_task_id/source_session 两列，
+ * **幂等兜底**每次 open 都跑（同 migrateP21SlotColumnsIfMissing 先例）：
+ * - `ollama_task_id`：上游数字 taskId（ollama 侧任务 id，journal 行里的 `task N`）。
+ *   task_id 自此承载**内部实例 id**（同一上游 id 的多个生命周期各占一行）。
+ *   旧行回填 ollama_task_id = task_id（旧库 task_id 即上游 id，恒等回填零信息损失）。
+ * - `source_session`：来源会话标记（本监控进程启动时刻 bootTs，写入时填充）。
+ *   区分「同一上游 id 在不同监控会话里的实例」；旧行回填 created_ts（近似）。
+ * 幂等：先查 PRAGMA 再 ALTER（ADD COLUMN 重复执行抛 duplicate column 非静默跳过；
+ * 「迁移跑到一半被杀、重启重跑」是真实风险）。验收：连续打开两次不报错、不重复加列。
+ */
+function migrateTaskInstanceColumnsIfMissing(db: DatabaseSync): void {
+  const cols = db.prepare('PRAGMA table_info(tasks)').all() as { name: string }[]
+  const has = (name: string): boolean => cols.some(c => c.name === name)
+  if (!has('ollama_task_id')) db.exec('ALTER TABLE tasks ADD COLUMN ollama_task_id INTEGER')
+  if (!has('source_session')) db.exec('ALTER TABLE tasks ADD COLUMN source_session INTEGER')
+  // 旧行回填（幂等：只补 NULL）。旧库 task_id 即上游 id。
+  db.exec('UPDATE tasks SET ollama_task_id = task_id WHERE ollama_task_id IS NULL')
+  db.exec('UPDATE tasks SET source_session = created_ts WHERE source_session IS NULL')
+  // 上游 id 反查索引：重启检测/按上游 id 查实例的主路径。
+  db.exec('CREATE INDEX IF NOT EXISTS idx_tasks_ollama_task_id ON tasks (ollama_task_id)')
+}
+
+/**
+ * issue #10（任务身份）：把 v5 及更早库的 task_id 语义从「上游 taskId」升级为
+ * 「内部实例 id」。**只处理含上游 id 的旧行**——幂等且可重跑：
+ * - 新库（migrate() 已建 ollama_task_id 列且新写入行已填）：所有行都有值，跳过。
+ * - 旧库（v5 及更早，task_id 即上游 id）：migrateTaskInstanceColumnsIfMissing 已
+ *   补列并回填 ollama_task_id = task_id；本函数再把 task_id 重编号为实例 id
+ *   （ollama_task_id 保持上游 id），并同步 task_raw/anomalies 的 task_id 引用。
+ *
+ * 重编号规则：按 start_ts 升序，每个上游 id 的第一行保留 task_id = 上游 id
+ * （恒等，兼容既有单生命周期行为与测试），其余行取 max(task_id)+1。task_raw /
+ * anomalies 按「旧 task_id → 新 task_id」映射表同步改写；anomalies 哨兵 -1 不动。
+ *
+ * 幂等判据：meta.task_instance_remap = 'done' 后跳过。重编号本身可安全重跑
+ * （映射表基于当前 task_id 与 ollama_task_id 列，重复执行结果一致）。
+ *
+ * issue #10 实现注记：**恒等分配下本函数实际不重编号任何行**——首见上游 id 的
+ * 实例 id = 上游 id，旧行 task_id 恰等于 ollama_task_id，无需变更；仅当存在
+ * 「task_id ≠ ollama_task_id」的行（理论上只可能来自手工插行/异常路径）才走
+ * 重编号分支。保留本函数是为了防御该边缘形态，正常 v5→v6 升级是纯加列+回填。
+ */
+function migrateTaskInstancesIfMissing(db: DatabaseSync): void {
+  const done = getMeta(db, 'task_instance_remap')
+  if (done === 'done') return
+  // 上游 id 列不存在（极老库、连 P1-4 都没有）→ 先补列再回填（兜底）。
+  migrateTaskInstanceColumnsIfMissing(db)
+  // 是否还有「task_id ≠ ollama_task_id」的行？没有则已是实例 id 形态，标记完成。
+  const pending = db.prepare('SELECT COUNT(*) AS n FROM tasks WHERE task_id IS NOT ollama_task_id').get() as { n: number }
+  if (pending.n === 0) {
+    setMeta(db, 'task_instance_remap', 'done')
+    return
+  }
+  // 旧行（task_id = ollama_task_id）重编号：按 start_ts 升序，每上游 id 首行恒等、
+  // 其余取 max(task_id)+1。先算 max，避免与既有 task_id 冲突。
+  const maxRow = db.prepare('SELECT COALESCE(MAX(task_id), 0) AS m FROM tasks').get() as { m: number }
+  let next = maxRow.m + 1
+  const rows = db.prepare('SELECT task_id, ollama_task_id, start_ts FROM tasks WHERE task_id IS NOT ollama_task_id ORDER BY start_ts ASC, task_id ASC').all() as { task_id: number; ollama_task_id: number; start_ts: number }[]
+  const seen = new Set<number>()
+  const remap = new Map<number, number>() // 旧 task_id → 新 task_id
+  for (const r of rows) {
+    const up = r.ollama_task_id
+    if (!seen.has(up)) {
+      seen.add(up)
+      remap.set(r.task_id, r.task_id) // 首行恒等
+      continue
+    }
+    // 冲突行：取 next 为新实例 id（同时推进 next，防多行撞同一值）。
+    while (remap.has(next) || next === up) next += 1
+    remap.set(r.task_id, next)
+    next += 1
+  }
+  if (remap.size === 0) {
+    setMeta(db, 'task_instance_remap', 'done')
+    return
+  }
+  db.exec('BEGIN')
+  try {
+    // tasks：先全部置为负临时值再置正，避免主键冲突（新 id 可能与旧 id 重叠）。
+    for (const [oldId] of remap) {
+      db.prepare('UPDATE tasks SET task_id = -task_id WHERE task_id = ?').run(oldId)
+    }
+    for (const [oldId, newId] of remap) {
+      db.prepare('UPDATE tasks SET task_id = ? WHERE task_id = ?').run(newId, -oldId)
+    }
+    // task_raw：按映射表同步改写（仅旧 task_id 在映射表中的行）。
+    for (const [oldId, newId] of remap) {
+      db.prepare('UPDATE task_raw SET task_id = ? WHERE task_id = ?').run(newId, oldId)
+    }
+    // anomalies：同上；哨兵 -1 不在映射表（映射表键是正整数旧 task_id），天然不动。
+    for (const [oldId, newId] of remap) {
+      db.prepare('UPDATE anomalies SET task_id = ? WHERE task_id = ?').run(newId, oldId)
+    }
+    setMeta(db, 'task_instance_remap', 'done')
+    db.exec('COMMIT')
+  } catch (e) {
+    db.exec('ROLLBACK')
+    throw e
+  }
 }
 
 function getMeta(db: DatabaseSync, key: string): string | null {
@@ -171,7 +280,12 @@ function migrate(db: DatabaseSync): void {
       created_ts INTEGER NOT NULL,
       updated_ts INTEGER NOT NULL,
       -- Last observed activity time (P0-2 stale 兜底；v3 新增)
-      last_event_ts INTEGER
+      last_event_ts INTEGER,
+      -- issue #10（任务身份，v6 新增）：上游数字 taskId（ollama 侧任务 id）。
+      -- task_id 自此承载内部实例 id（同一上游 id 多生命周期各占一行）。
+      ollama_task_id INTEGER,
+      -- issue #10：来源会话标记（监控进程 bootTs；区分不同监控会话的实例）。
+      source_session INTEGER
     )
   `)
   db.exec(`
@@ -334,6 +448,13 @@ export function upsertTask(
     status?: TaskRecord['status']
     lastEventTs?: number | null
     createdTs?: number
+    /**
+     * issue #10：上游数字 taskId（ollama 侧任务 id）。写入 tasks.ollama_task_id
+     * 列；缺省时回退 taskId（兼容未传该字段的旧调用方，语义 = 实例 id 即上游 id）。
+     */
+    ollamaTaskId?: number
+    /** issue #10：来源会话标记（监控进程 bootTs）。缺省 null（手工插行/旧路径）。 */
+    sourceSession?: number | null
   },
 ): void {
   const now = Date.now()
@@ -359,6 +480,7 @@ export function upsertTask(
       last_event_ts,
       endpoint, model,
       slot_reason, f_sim, f_keep,
+      ollama_task_id, source_session,
       created_ts, updated_ts
     ) VALUES (
       ?, ?, ?, ?,
@@ -379,6 +501,7 @@ export function upsertTask(
       ?,
       ?, ?,
       ?, ?, ?,
+      ?, ?,
       ?, ?
     )
     ON CONFLICT(task_id) DO UPDATE SET
@@ -428,6 +551,10 @@ export function upsertTask(
       slot_reason = COALESCE(excluded.slot_reason, tasks.slot_reason),
       f_sim = COALESCE(excluded.f_sim, tasks.f_sim),
       f_keep = COALESCE(excluded.f_keep, tasks.f_keep),
+      -- issue #10：上游 id / 来源会话——实例行身份列，冲突更新时不覆盖
+      -- （同一实例的这两列恒定；COALESCE 防旧调用方缺省值抹掉已有值）。
+      ollama_task_id = COALESCE(excluded.ollama_task_id, tasks.ollama_task_id),
+      source_session = COALESCE(excluded.source_session, tasks.source_session),
       updated_ts = excluded.updated_ts
   `).run(
     task.taskId, task.startTs, task.endTs ?? null, task.status ?? 'running',
@@ -452,6 +579,9 @@ export function upsertTask(
     // P2-1（13-task A-3）：slot 三列（pending-slot 回填的结论字段；null 不覆盖
     // 已有值，COALESCE 语义同现有字段）。
     task.slotReason ?? null, task.fSim ?? null, task.fKeep ?? null,
+    // issue #10：上游 id / 来源会话（ollamaTaskId 缺省回退 taskId——旧调用方
+    // 兼容；sourceSession 缺省 null）。
+    task.ollamaTaskId ?? task.taskId, task.sourceSession ?? null,
     task.createdTs ?? now, now,
   )
 }
@@ -461,21 +591,38 @@ export function insertRawLine(db: DatabaseSync, taskId: number, ts: number | nul
   db.prepare('INSERT INTO task_raw (task_id, ts, line) VALUES (?, ?, ?)').run(taskId, ts, line)
 }
 
-/** Query tasks with optional filters. */
+/**
+ * Query tasks with optional filters.
+ *
+ * 时间窗列（issue #5）：timeBy='start'（默认，原语义）dayStart/dayEnd 过滤
+ * start_ts；timeBy='end' 过滤 end_ts（完成时间筛选——统计 days 按 end_ts
+ * 归天，跨午夜任务从统计下钻用 'end' 才能与统计计数对齐；运行中任务
+ * end_ts 为 NULL，SQL 比较天然排除，不另写 IS NOT NULL）。只切换窗口落在
+ * 哪一列，不附加「只看已完成」语义（timeBy='end' 且无时间窗时行为与默认
+ * 完全一致）。
+ *
+ * stale 口径（审查修复 finding 1）：scanStale 置 stale 时写 endTs=
+ * lastEventTs，stale 行 end_ts 会落进 timeBy='end' 窗口——而 computeStats
+ * 只统计 status='completed'。store 层保持「只切列」通用语义，口径对齐由
+ * 调用方负责：面板统计下钻经 buildDrillQueryParams 同时带 timeBy=end 与
+ * status=completed（src/client/date-filter.ts），列表/total 与统计行同口径。
+ */
 export function queryTasks(
   db: DatabaseSync,
-  { limit = 100, offset = 0, dayStart = null, dayEnd = null, status = null }: {
+  { limit = 100, offset = 0, dayStart = null, dayEnd = null, status = null, timeBy = 'start' }: {
     limit?: number
     offset?: number
     dayStart?: number | null
     dayEnd?: number | null
     status?: string | null
+    timeBy?: 'start' | 'end'
   } = {},
 ): TaskRow[] {
+  const tsCol = timeBy === 'end' ? 'end_ts' : 'start_ts'
   let sql = 'SELECT * FROM tasks WHERE 1=1'
   const params: SQLInputValue[] = []
-  if (dayStart !== null) { sql += ' AND start_ts >= ?'; params.push(dayStart) }
-  if (dayEnd !== null) { sql += ' AND start_ts < ?'; params.push(dayEnd) }
+  if (dayStart !== null) { sql += ` AND ${tsCol} >= ?`; params.push(dayStart) }
+  if (dayEnd !== null) { sql += ` AND ${tsCol} < ?`; params.push(dayEnd) }
   if (status !== null) { sql += ' AND status = ?'; params.push(status) }
   sql += ' ORDER BY start_ts DESC LIMIT ? OFFSET ?'
   params.push(limit, offset)
@@ -489,16 +636,18 @@ export function queryTasks(
  */
 export function countTasks(
   db: DatabaseSync,
-  { dayStart = null, dayEnd = null, status = null }: {
+  { dayStart = null, dayEnd = null, status = null, timeBy = 'start' }: {
     dayStart?: number | null
     dayEnd?: number | null
     status?: string | null
+    timeBy?: 'start' | 'end'
   } = {},
 ): number {
+  const tsCol = timeBy === 'end' ? 'end_ts' : 'start_ts'
   let sql = 'SELECT COUNT(*) FROM tasks WHERE 1=1'
   const params: SQLInputValue[] = []
-  if (dayStart !== null) { sql += ' AND start_ts >= ?'; params.push(dayStart) }
-  if (dayEnd !== null) { sql += ' AND start_ts < ?'; params.push(dayEnd) }
+  if (dayStart !== null) { sql += ` AND ${tsCol} >= ?`; params.push(dayStart) }
+  if (dayEnd !== null) { sql += ` AND ${tsCol} < ?`; params.push(dayEnd) }
   if (status !== null) { sql += ' AND status = ?'; params.push(status) }
   const row = db.prepare(sql).get(...params) as { 'COUNT(*)': number } | undefined
   return row?.['COUNT(*)'] ?? 0
@@ -507,6 +656,25 @@ export function countTasks(
 /** Get a single task by id. */
 export function getTask(db: DatabaseSync, taskId: number): TaskRow | null {
   return (db.prepare('SELECT * FROM tasks WHERE task_id = ?').get(taskId) as TaskRow | undefined) ?? null
+}
+
+/**
+ * issue #10：取上游 taskId 的**当前实例**（task_id 最大 = 最近一个生命周期）。
+ * 无行返回 null。加载/重启检测用。
+ */
+export function getCurrentTaskInstance(db: DatabaseSync, ollamaTaskId: number): TaskRow | null {
+  return (db.prepare('SELECT * FROM tasks WHERE ollama_task_id = ? ORDER BY task_id DESC LIMIT 1').get(ollamaTaskId) as TaskRow | undefined) ?? null
+}
+
+/**
+ * issue #10：为上游 taskId 分配新的内部实例 id。
+ * 规则：取全表 max(task_id)+1（保证唯一、单调递增）。首见上游 id 不走本函数
+ * （service 侧恒等分配 task_id = 上游 id）；本函数只服务「重启检测命中」的
+ * 新实例。返回新实例 id（调用方负责用它建内存对象 + 落库）。
+ */
+export function allocateTaskInstanceId(db: DatabaseSync): number {
+  const row = db.prepare('SELECT COALESCE(MAX(task_id), 0) AS m FROM tasks').get() as { m: number }
+  return row.m + 1
 }
 
 // ===== P1-5 anomalies（11-task 阶段 1，《06》四）=====
@@ -547,6 +715,46 @@ export function queryAnomalies(
   sql += ' ORDER BY ts DESC LIMIT ? OFFSET ?'
   params.push(limit, offset)
   return db.prepare(sql).all(...params) as AnomalyRow[]
+}
+
+/**
+ * issue #10（审查修复）：anomalies 行 join tasks 取**上游 taskId**。
+ *
+ * 为什么单独一个函数而不是改 queryAnomalies：queryAnomalies 是 store 层
+ * 原样行查询（anomalies.test 阶段 1/2 的 DB 层验收依赖 task_id=实例 id
+ * 语义）；join 归一是**路由层 API 输出**的职责（《06》四.3 taskId 口径 =
+ * 上游 id，与 SSE/Task 对象一致），放这里避免把 store 层语义搅混。
+ *
+ * join 语义：
+ * - `LEFT JOIN tasks`：任务行被保留期清理删掉后 anomalies 行仍存活（《06》
+ *   四.1 不加外键），此时 upstreamTaskId=null——调用方（routes）回退输出
+ *   实例 id（任务已删，实例 id 不会被新任务复用：新实例 id 只增不减）。
+ * - 上游 id 取 `ollama_task_id ?? task_id`：与 rowToTask/loadRecentTasks 同
+ *   口径（ollama_task_id 列自 v6 起非空，?? 是防手工插行的兜底）。
+ * - 唯一索引 (task_id, type, ts) 保证 join 不会放大行数（tasks.task_id 是主键）。
+ * 过滤条件与 queryAnomalies/countAnomalies 完全同构（total 同源承诺不破）。
+ */
+export function queryAnomaliesWithUpstream(
+  db: DatabaseSync,
+  { limit = 100, offset = 0, type = null, dayStart = null, dayEnd = null }: {
+    limit?: number
+    offset?: number
+    type?: AnomalyType | null
+    dayStart?: number | null
+    dayEnd?: number | null
+  } = {},
+): (AnomalyRow & { upstream_task_id: number | null })[] {
+  let sql = `
+    SELECT a.*, t.ollama_task_id AS upstream_task_id
+    FROM anomalies a LEFT JOIN tasks t ON t.task_id = a.task_id
+    WHERE 1=1`
+  const params: SQLInputValue[] = []
+  if (type !== null) { sql += ' AND a.type = ?'; params.push(type) }
+  if (dayStart !== null) { sql += ' AND a.ts >= ?'; params.push(dayStart) }
+  if (dayEnd !== null) { sql += ' AND a.ts < ?'; params.push(dayEnd) }
+  sql += ' ORDER BY a.ts DESC LIMIT ? OFFSET ?'
+  params.push(limit, offset)
+  return db.prepare(sql).all(...params) as (AnomalyRow & { upstream_task_id: number | null })[]
 }
 
 /**
@@ -779,6 +987,14 @@ export function queryCacheSaveStats(
 /**
  * Delete tasks older than cutoff. Returns count of deleted tasks.
  *
+ * issue #2：删除直接按 end_ts 条件进行（不再先 SELECT 再按 id 逐个绑定 IN
+ * 删除）——旧实现每个 id 占一个 SQL 变量，SQLite 参数上限（SQLite ≤32766、
+ * node:sqlite 报 SQLITE_MAX_VARIABLE_NUMBER）在停机积压/缩短保留期攒出大批
+ * 过期任务时抛 "too many SQL variables"，清理被阻断且下一轮仍选中整批、
+ * 永远删不动。新实现单条 DELETE 只绑一个 cutoff 变量，行数无上限；返回
+ * changes 即实际删除数（DELETE RETURNING task_id 同语句返回被删 id，
+ * cleanupTimer 用它做内存同步，不再先扫一遍）。
+ *
  * P1-6（12-task A-2）语义收窄：**只删 tasks 行，不再级联删 task_raw**。
  * task_raw 改由 deleteOldRaw 按行 ts 独立清理（过期且无未结束父任务的行才删，
  * issue #1 后含任务行已删的孤儿行）——若继续级联，任务按 taskRetentionDays
@@ -786,12 +1002,24 @@ export function queryCacheSaveStats(
  * running 任务（end_ts NULL）永不清理。
  */
 export function deleteOldTasks(db: DatabaseSync, cutoffTs: number): number {
-  const old = db.prepare('SELECT task_id FROM tasks WHERE end_ts IS NOT NULL AND end_ts < ?').all(cutoffTs) as { task_id: number }[]
-  if (old.length === 0) return 0
-  const ids = old.map(r => r.task_id)
-  const placeholders = ids.map(() => '?').join(',')
-  db.prepare(`DELETE FROM tasks WHERE task_id IN (${placeholders})`).run(...ids)
-  return ids.length
+  const info = db.prepare('DELETE FROM tasks WHERE end_ts IS NOT NULL AND end_ts < ?').run(cutoffTs)
+  return Number(info.changes)
+}
+
+/**
+ * issue #2：删除早于 cutoff 的任务并返回被删任务的 id（供 cleanupTimer
+ * 删除成功后同步内存 tasks Map 与 unmatched 集合）。与 deleteOldTasks 同一
+ * 判据（end_ts IS NOT NULL AND end_ts < ?），同一语句 DELETE RETURNING
+ * task_id 返回全部被删 id——单变量绑定，行数无上限，无参数上限风险。
+ *
+ * 与 deleteOldTasks 分开两个函数：deleteOldTasks 是 store.js 垫片既有导出、
+ * 被既有测试直接调用（签名 number 不变）；返回 id 列表的新能力由本函数承担，
+ * cleanupTimer 改用本函数（一次扫描 = 删除 + 拿 id，消除旧实现
+ * listExpiredTaskIds 先扫一遍再删的重复扫描）。
+ */
+export function deleteOldTasksReturningIds(db: DatabaseSync, cutoffTs: number): number[] {
+  const rows = db.prepare('DELETE FROM tasks WHERE end_ts IS NOT NULL AND end_ts < ? RETURNING task_id').all(cutoffTs) as { task_id: number }[]
+  return rows.map(r => r.task_id)
 }
 
 /**
@@ -829,8 +1057,9 @@ export function deleteOldRaw(db: DatabaseSync, rawCutoffTs: number): number {
 
 /**
  * P0-4 A-4：列出将被保留期清理的任务 id（end_ts 非空且早于 cutoff）。
- * cleanupTimer 先调本函数拿 ids，再 deleteOldTasks 删 DB 行，最后按 ids
- * 同步清理内存 tasks Map 与 unmatched 集合（B2：内存 Map 只进不出的无界增长）。
+ * 保留为只读预演/观测接口；cleanupTimer 的删除+取 id 已改走
+ * deleteOldTasksReturningIds（issue #2：单条 DELETE RETURNING，一次扫描，
+ * 不再先扫一遍再删）。running 任务（end_ts NULL）永不被列出。
  */
 export function listExpiredTaskIds(db: DatabaseSync, cutoffTs: number): number[] {
   const rows = db.prepare('SELECT task_id FROM tasks WHERE end_ts IS NOT NULL AND end_ts < ?').all(cutoffTs) as { task_id: number }[]
@@ -877,6 +1106,10 @@ export function migrateFromBak(db: DatabaseSync, bakDir: string): number {
         // （深度研究书修订 #1：migrateFromBak 是 upsertTask 的第五处调用路径）。
         lastEventTs: record.lastEventTs ?? record.startTs ?? null,
         createdTs: record.startTs ?? Date.now(),
+        // issue #10：.bak 记录只有上游 taskId（无实例概念），恒等回填——
+        // 实例 id = 上游 id（首见分配），source_session 用 startTs 近似。
+        ollamaTaskId: record.taskId,
+        sourceSession: record.startTs ?? null,
       })
       count += 1
     } catch { /* skip malformed */ }

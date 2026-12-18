@@ -26,9 +26,10 @@ import z from '@deepseek-ai/schemastery'
 import type { DatabaseSync } from 'node:sqlite'
 import {
   openDatabase, upsertTask, insertRawLine, queryTasks,
-  deleteOldTasks, deleteOldRaw, listExpiredTaskIds, migrateFromBak,
+  deleteOldTasksReturningIds, deleteOldRaw, migrateFromBak,
   insertAnomaly, ANOMALY_TASK_ID_UNATTRIBUTED,
   insertGpuSample, deleteOldGpuSamples, insertMetric,
+  getCurrentTaskInstance, allocateTaskInstanceId,
 } from '../store.ts'
 import { parseLine } from '../parser.ts'
 import { ModelLoadTracker } from '../model-load.ts'
@@ -128,21 +129,38 @@ export class OllamaMonitor extends Service {
   staleAfterMs: number
   dbPath: string
 
-  /** In-memory task state mirror: taskId -> task record (for live view). */
+  /**
+   * In-memory task state mirror: **上游 taskId** -> 当前任务实例（issue #10）。
+   * 键保持上游 id（API/SSE/前端兼容）；值的 taskInstanceId 承载内部实例 id
+   * （tasks.task_id 的真实含义），ollamaTaskId 承载上游 id。同一上游 id 重启后
+   * Map 条目指向新实例（旧实例行保留在 DB，见重启检测）。
+   */
   tasks: Map<number, MemoryTask>
   /**
-   * P0-4 A-1 待匹配集合：prompt-mem 匹配只扫此 Set（taskId -> true）。
+   * P0-4 A-1 待匹配集合：prompt-mem 匹配只扫此 Set（上游 taskId -> true）。
    * task-start 时加入；cleanupTimer 删 DB 行时同步清理。GIN 的 HTTP 归属
    * **不走**此集合（issue #12 起走 httpCandidates，两集合分离）。
+   * issue #10：键是上游 taskId（与 tasks Map 同键空间）。
    */
   unmatched: Set<number>
   /**
-   * issue #12（P0-4 精确化批 B-1）：GIN HTTP 归属候选集（taskId -> release
-   * 时刻 endTs）。与 unmatched 分离：release 完成时加入、匹配成功即消费、
-   * 超 30s 窗淘汰、cleanupTimer 删 DB 行时同步清理。规模只随近期流量变化，
-   * 不再随历史任务累积。
+   * issue #12（P0-4 精确化批 B-1）：GIN HTTP 归属候选集（**实例 id** ->
+   * release 时刻 endTs）。与 unmatched 分离：release 完成时加入、匹配成功
+   * 即消费、超 30s 窗淘汰、cleanupTimer 删 DB 行时同步清理。规模只随近期
+   * 流量变化，不再随历史任务累积。
+   * issue #10 合并：键用**实例 id**（task.taskId，与 tasks 表主键/raw/
+   * anomaly 关联同口径）——tasks Map 以上游 id 为键，匹配时经 instanceUpstream
+   * 反查上游 id 再查 tasks；匹配到但上游条目已指向**新实例**（同上游 id 重启
+   * 换实例）→ 懒淘汰不归属，旧实例的迟到 GIN 不落到新实例名下。
    */
   httpCandidates: Map<number, number>
+  /**
+   * issue #10 审查修复（低风险）：**实例 id → 上游 id** 反查索引，与 tasks
+   * Map 同步维护（set 时写、delete 时删）。cleanupTimer 清理被删实例时按
+   * instanceId O(1) 反查上游 id 删内存条目，不再全量扫 tasks Map
+   * （原 O(n×m) 反查：expiredIds 每个都线性扫一遍）。
+   */
+  instanceUpstream: Map<number, number>
   /** Current busy state. */
   busy = false
   /** Local IPs for source classification. */
@@ -227,6 +245,7 @@ export class OllamaMonitor extends Service {
     this.tasks = new Map()
     this.unmatched = new Set()
     this.httpCandidates = new Map()
+    this.instanceUpstream = new Map()
     this.localIps = this.detectLocalIps()
     this.bootTs = Date.now()
 
@@ -280,6 +299,8 @@ export class OllamaMonitor extends Service {
     // 包括父任务已删除的孤儿行）、gpu_samples 随 raw 层、metrics
     // 永久保留不碰。store 只管 DB、这里只管编排（为 P1-1 留接缝）。
     // issue #1：deleteOldRaw 判据改 NOT EXISTS 未结束父任务，孤儿行可清。
+    // issue #2：tasks 清理改 deleteOldTasksReturningIds 单条 DELETE RETURNING
+    // （单变量绑定，大批积压不再触发 SQLite 参数上限阻断清理）。
     this.cleanupTimer = setInterval(() => {
       if (this.disposed) return
       try {
@@ -291,21 +312,10 @@ export class OllamaMonitor extends Service {
         // P0-4 A-4（B2 顺手修，执行书 §二 A-4）：删 DB 行的同时把被清理任务
         // 从内存 tasks Map 与 unmatched 集合移除——此前 tasks 只进不出，
         // getMostRecentActiveTask 每次 O(n) 全量扫，长期运行劣化。
-        const taskCutoff = Date.now() - this.taskRetentionMs
-        const expiredIds = listExpiredTaskIds(this.db, taskCutoff)
-        deleteOldTasks(this.db, taskCutoff)
-        for (const id of expiredIds) {
-          this.tasks.delete(id)
-          this.unmatched.delete(id)
-          this.httpCandidates.delete(id)
-        }
-        // issue #12（P0-4 精确化批 B-1）：HTTP 候选集窗口兜底淘汰——超过
-        // 30s 窗的候选不再可能被匹配到（matchHttpCandidate 到达时也会逐条
-        // 懒淘汰），这里把长期无 GIN 到达的残留一并清掉，候选规模恒随
-        // 近期流量、不随历史累积。
-        for (const [id, endTs] of this.httpCandidates) {
-          if (Date.now() - endTs > HTTP_CANDIDATE_WINDOW_MS) this.httpCandidates.delete(id)
-        }
+        // issue #2 + issue #10：删除+取 id+内存同步收口到 cleanupTasks，
+        // 便于测试直接调用验证（定时器载体下 Service.init 不跑）。
+        // issue #12：cleanupTasks 内同步清理 httpCandidates 候选集。
+        this.cleanupTasks()
         // 2026-12-16：GPU 采样清理（复用 cleanupTimer，不另起定时器）。
         // P1-6 归属：随 raw 层（rawRetentionMs）——GPU 采样是短期遥测明细、
         // 与原始日志同层（见执行日志 2026-12-16 决定；执行书未涵盖此项，
@@ -365,8 +375,20 @@ export class OllamaMonitor extends Service {
   loadRecentTasks(): void {
     try {
       const rows = queryTasks(this.db, { limit: 200 })
+      // issue #10：tasks Map 以**上游 id**为键、值指向该上游 id 的当前实例
+      // （task_id 最大的行）。queryTasks 按 start_ts DESC 返回，同一上游 id 的
+      // 多实例可能都在窗口内——只保留 task_id 最大者（最新生命周期）。
+      const currentByUpstream = new Map<number, TaskRow>()
       for (const row of rows) {
-        this.tasks.set(row.task_id, this.rowToTask(row))
+        const up = row.ollama_task_id ?? row.task_id
+        const prev = currentByUpstream.get(up)
+        if (prev === undefined || row.task_id > prev.task_id) currentByUpstream.set(up, row)
+      }
+      for (const [upstreamId, row] of currentByUpstream) {
+        const task = this.rowToTask(row)
+        task.taskInstanceId = row.task_id
+        this.tasks.set(upstreamId, task)
+        this.indexInstance(upstreamId, row.task_id)
       }
       // P0-4 A-1：加载路径同步重建待匹配集合——running 的任务才可被
       // GIN/prompt-mem 匹配（completed/stale 已终态，不再接收归属）。
@@ -383,7 +405,13 @@ export class OllamaMonitor extends Service {
   /** Convert a SQLite row to a task object. */
   rowToTask(row: TaskRow): MemoryTask {
     return {
+      // issue #10：taskId 承载**内部实例 id**（= row.task_id，与 DB 主键一致；
+      // raw/anomaly/详情按此关联）。API 输出的上游 id 见 ollamaTaskId 与
+      // mergeLiveProgress 的归一（API 兼容：响应 taskId 字段 = 上游 id）。
       taskId: row.task_id,
+      // issue #10：上游数字 taskId（ollama 侧任务 id）。旧行未回填时 ?? task_id
+      // 兜底（迁移后恒有值）。API/SSE/前端输出的 taskId 取此值。
+      ollamaTaskId: row.ollama_task_id ?? row.task_id,
       // P0-6 (05-task 执行书 A-6 / 拍板①): v1.0 Task 字段集 41 字段，补
       // createdAt 映射（DB 列 created_ts 已存在，store.js v3）。v1 与旧路径
       // 都补——《06》Task 对象是共用规格，「只增字段不算破坏」。
@@ -459,7 +487,13 @@ export class OllamaMonitor extends Service {
    * 不让字段在响应里忽有忽无）。意见书 §7.3 定稿函数；list 与 detail 两路由共用。
    */
   mergeLiveProgress(task: MemoryTask): MemoryTask {
-    const mem = this.tasks.get(task.taskId)
+    // issue #10：API 输出的 taskId 取**上游 id**（前端/测试兼容；taskId 字段
+    // 在 rowToTask 是实例 id，此处归一为上游 id——API 契约不变）。task 参数
+    // 来自 rowToTask（ollamaTaskId=上游 id）；内存条目可能已换实例（重启
+    // 检测），进度合并仍按上游 id 找当前条目。
+    const upstreamId = task.ollamaTaskId ?? task.taskId
+    task.taskId = upstreamId
+    const mem = this.tasks.get(upstreamId)
     if (mem !== undefined && mem.status === 'running') {
       // ?? null：加载路径（loadRecentTasks→rowToTask）不产出这两字段（undefined），
       // 尚无进度行的 running 任务归一为 null，防 UI `!== null` 把 undefined 当真。
@@ -538,7 +572,17 @@ export class OllamaMonitor extends Service {
     // Track current task for taskId-less lines (sampler params, GIN, prompt-mem).
     if (event.taskId !== null) this.currentTaskId = event.taskId
 
-    const task = event.taskId !== null ? this.getOrCreateTask(event.taskId) : null
+    // issue #10（任务身份）：task-start 事件做重启检测（同一上游 id 上一生命周期
+    // 已结束 → 新实例）；其余事件只取/建（不触发重启检测，防迟到 GIN 等误建新实例）。
+    // getOrCreateTask 第二参 eventTs 仅 task-start 传值（= 重启检测触发信号）。
+    const task = event.taskId !== null
+      ? this.getOrCreateTask(event.taskId, event.kind === 'task-start' ? event.ts : null)
+      : null
+
+    // issue #10（任务身份）：task-start 到达且发生了重启检测（内存条目被换成
+    // 新实例）→ unmatched 集合按上游 id 维护（add 幂等，无需特殊处理；但
+    // currentTaskId 若指向旧实例的上游 id 无需动——键空间是上游 id）。
+    // task-start 的 SSE 发布与 unmatched 加入在下方原有逻辑（键 = 上游 id）。
 
     // P0-2: 每命中该任务刷新 lastEventTs（event.ts 为 null 时不刷新）。
     // 活跃任务约 3 秒一行 n_gen 持续刷新；真正中断的任务不会再有后续行。
@@ -556,6 +600,10 @@ export class OllamaMonitor extends Service {
       checkBusy: () => this.checkBusy(),
       // P2-1（13-task A-5）：pending-slot 缓存读取（service 侧持有）。
       getPendingSlot: () => this.pendingSlot,
+      // issue #10（任务身份）：raw/anomaly 按**实例 id**关联（task-start 后
+      // rawTaskId 取当前实例；重启检测换实例时旧实例 raw 不混入新实例）。
+      // 缺省（测试注入点）回退 taskId。
+      rawTaskIdOf: (t) => t.taskInstanceId ?? t.taskId,
     }
     const result = applyEvent(task, event, ctx)
 
@@ -573,25 +621,30 @@ export class OllamaMonitor extends Service {
     // P0-4 A-1：task-start 只进 prompt-mem 待匹配集合（applyEvent 不碰
     // service 状态）。HTTP 归属候选在 release 完成时进 httpCandidates
     // （issue #12），task-start 不进——未结束任务的 GIN 响应尚不存在。
+    // issue #10：unmatched/currentTaskId/SSE 全部用**上游 id**（task.ollamaTaskId）
+    // ——键空间是上游 id，与 tasks Map 同口径；实例 id 只用于 raw/anomaly 关联
+    // 与 HTTP 归属候选集（httpCandidates 键，见 release 分支）。
     if (event.kind === 'task-start' && task !== null) {
-      this.unmatched.add(task.taskId)
+      this.unmatched.add(task.ollamaTaskId)
       this.busy = true
     }
     // P2-5（16-task 执行书 A-2）：SSE task-start 事件（E1：只带
     // taskId/startTs/slotId，不含 promptTokens——new-prompt 行在后，发出时
     // 必然没有，拍板 #1.15）。processLine 只入队 + 通知，不直接 res.write。
     // ts=null 的事件不发（与 recordAnomalies 同口径：无时间戳无法去重）。
+    // issue #10：SSE taskId 输出**上游 id**（前端/测试兼容；实例 id 不进事件）。
     if (event.kind === 'task-start' && task !== null && event.ts !== null) {
       this.events.publish('task-start', {
-        taskId: task.taskId,
+        taskId: task.ollamaTaskId,
         startTs: task.startTs,
         slotId: task.slotId,
       }, event.ts)
     }
     // P0-4 A-1：release 完成后清 currentTaskId + checkBusy（applyEvent 不碰
     // service 状态；守卫在 applyEvent release 分支，见该文件注释）。
+    // issue #10：currentTaskId 键空间是上游 id，比较/清空都用 ollamaTaskId。
     if (event.kind === 'release' && task !== null && task.status === 'completed') {
-      if (this.currentTaskId === task.taskId) this.currentTaskId = null
+      if (this.currentTaskId === task.ollamaTaskId) this.currentTaskId = null
       this.checkBusy()
       // issue #12（P0-4 精确化批 B-1）：release 完成即进 HTTP 归属候选集
       // （taskId -> endTs）。GIN 行在 release 之后到达（99.3% 同秒），
@@ -605,7 +658,7 @@ export class OllamaMonitor extends Service {
       // status，也不发事件（与状态机口径一致：幽灵行只补字段）。
       if (event.ts !== null) {
         this.events.publish('task-end', {
-          taskId: task.taskId,
+          taskId: task.ollamaTaskId,
           endTs: task.endTs,
           totalMs: task.totalMs,
           truncated: task.truncated,
@@ -628,7 +681,15 @@ export class OllamaMonitor extends Service {
     // 原始行（无主行诚实丢弃，比落错好，执行书 §二 A-2）。非 GIN/prompt-mem
     // 行（sampler 参数行等）仍按 currentTaskId 落。
     // P1-3：prompt-progress 同样跳过 raw（skipPersist 复用，两处都跳过）。
-    const rawTaskId = result.rawLineTaskId !== null ? result.rawLineTaskId : this.currentTaskId
+    // issue #10：raw 按**实例 id**关联——currentTaskId 是上游 id（无主行归属），
+    // 转当前实例 id 落 task_raw；匹配结果（result.rawLineTaskId）已是实例 id
+    // （state-machine 侧经 ctx.rawTaskIdOf 转换）。无当前实例（currentTaskId
+    // 对应任务已被清理）→ 不落（诚实丢弃）。
+    let rawTaskId: number | null = result.rawLineTaskId
+    if (rawTaskId === null && this.currentTaskId !== null) {
+      const cur = this.tasks.get(this.currentTaskId)
+      rawTaskId = cur !== undefined ? (cur.taskInstanceId ?? cur.taskId) : null
+    }
     if (rawTaskId !== null && !skipPersist) {
       try { insertRawLine(this.db, rawTaskId, event.ts, line) } catch (error) {
         console.error('ollama-monitor: insertRawLine failed:', error instanceof Error ? error.message : String(error))
@@ -661,6 +722,10 @@ export class OllamaMonitor extends Service {
    * @param rawLineTaskId 状态机同一次匹配结果（ApplyResult.rawLineTaskId）：
    *   GIN 5xx 归属与 HTTP 字段归属共用（issue #12「将同一匹配结果传给 raw
    *   和异常写入」）。非 GIN 事件恒 null。
+   *   issue #10：该值是**实例 id**（state-machine 经 ctx.rawTaskIdOf 转换），
+   *   anomalies 按实例关联同口径；SSE 输出需经 instanceUpstream 归一为上游 id。
+   * issue #10（任务身份）：DB 写入按**实例 id**（anomalies.task_id 与 task_raw
+   * 同口径，详情/异常列表按实例关联）；SSE 广播仍按**上游 id**（前端兼容）。
    */
   private recordAnomalies(event: TaskEvent, rawLineTaskId: number | null): void {
     if (event.ts === null) return
@@ -669,16 +734,19 @@ export class OllamaMonitor extends Service {
       switch (event.kind) {
         case 'release': {
           if (event.data.truncated && event.taskId !== null) {
-            insertAnomaly(this.db, { taskId: event.taskId, type: 'truncated', ts: t, detail: `输出被截断（truncated=1，n_tokens=${event.data.nTokens}）` })
+            const inst = this.instanceIdOf(event.taskId)
+            insertAnomaly(this.db, { taskId: inst, type: 'truncated', ts: t, detail: `输出被截断（truncated=1，n_tokens=${event.data.nTokens}）` })
             // P2-5（16-task 执行书 A-2）：anomaly 事件源——在 11-task 的
             // insert 点加一行通知广播器（改动面一行，意见书 §三-8）。
+            // SSE taskId 输出上游 id（前端兼容）。
             this.events.publish('anomaly', { taskId: event.taskId, type: 'truncated', detail: `输出被截断（truncated=1，n_tokens=${event.data.nTokens}）`, ts: t }, t)
           }
           break
         }
         case 'cache-miss': {
           if (event.taskId !== null) {
-            insertAnomaly(this.db, { taskId: event.taskId, type: 'swa-reprocess', ts: t, detail: 'SWA 全量重算（forcing full prompt re-processing，性能信号）' })
+            const inst = this.instanceIdOf(event.taskId)
+            insertAnomaly(this.db, { taskId: inst, type: 'swa-reprocess', ts: t, detail: 'SWA 全量重算（forcing full prompt re-processing，性能信号）' })
             // P2-5：anomaly 事件源（同 release 分支，一行通知）。
             this.events.publish('anomaly', { taskId: event.taskId, type: 'swa-reprocess', detail: 'SWA 全量重算（forcing full prompt re-processing，性能信号）', ts: t }, t)
           }
@@ -692,14 +760,27 @@ export class OllamaMonitor extends Service {
             // false）不进候选匹配 → 按无归属落（与 P0-4 inference 过滤同一
             // 口径）。匹配不到 → 哨兵 -1 + detail 记路径+状态码+IP+原始时长
             // 字符串（《06》四.4 无归属 5xx 必做）。
-            const target = rawLineTaskId !== null ? (this.tasks.get(rawLineTaskId) ?? null) : null
+            // issue #10：rawLineTaskId 是**实例 id**（state-machine 经
+            // ctx.rawTaskIdOf 转换）——tasks Map 以上游 id 为键，经
+            // instanceUpstream 反查上游 id 再取当前实例（任务已被清理时反查
+            // 不到 → 无归属，同哨兵路径）。
+            let target: MemoryTask | null = null
+            if (rawLineTaskId !== null) {
+              const upstreamId = this.instanceUpstream.get(rawLineTaskId)
+              if (upstreamId !== undefined) {
+                const mem = this.tasks.get(upstreamId)
+                if (mem !== undefined && (mem.taskInstanceId ?? mem.taskId) === rawLineTaskId) target = mem
+              }
+            }
             if (target !== null) {
+              // issue #10：DB 写实例 id、SSE 写上游 id。
+              const inst = target.taskInstanceId ?? target.taskId
               insertAnomaly(this.db, {
-                taskId: target.taskId, type: 'http-5xx', ts: t,
+                taskId: inst, type: 'http-5xx', ts: t,
                 detail: `${event.data.method} ${event.data.path} ${event.data.status} ip=${event.data.ip} 时长=${event.data.durationRaw}`,
               })
               // P2-5：anomaly 事件源（http-5xx，有归属）。
-              this.events.publish('anomaly', { taskId: target.taskId, type: 'http-5xx', detail: `${event.data.method} ${event.data.path} ${event.data.status} ip=${event.data.ip} 时长=${event.data.durationRaw}`, ts: t }, t)
+              this.events.publish('anomaly', { taskId: target.ollamaTaskId, type: 'http-5xx', detail: `${event.data.method} ${event.data.path} ${event.data.status} ip=${event.data.ip} 时长=${event.data.durationRaw}`, ts: t }, t)
             } else {
               insertAnomaly(this.db, {
                 taskId: ANOMALY_TASK_ID_UNATTRIBUTED, type: 'http-5xx', ts: t,
@@ -721,47 +802,144 @@ export class OllamaMonitor extends Service {
     }
   }
 
-  /** Get or create a task record. */
-  getOrCreateTask(taskId: number): MemoryTask {
-    let task = this.tasks.get(taskId)
-    if (task === undefined) {
-      const now = Date.now()
-      task = {
-        taskId, startTs: 0, endTs: null, status: 'running',
-        // P0-2: 初始 lastEventTs = 创建时刻（第一条事件到达时；加载路径见 rowToTask）。
-        lastEventTs: now,
-        promptTokens: null, cacheHit: null, cacheNPast: null, cacheSource: null,
-        prefillMs: null, prefillTokens: null, prefillMsPerToken: null, prefillTokPerSec: null,
-        decodeMs: null, decodeTokens: null, decodeMsPerToken: null, decodeTokPerSec: null,
-        totalMs: null, totalTokens: null, truncated: null, releaseNTokens: null,
-        liveGen: null, liveTg: null,
-        // P1-3（09-task A-3）：prefill 实时进度，仅内存字段（与 liveGen/liveTg 并列；
-        // DB 无列、persistTask 不写、schema 不升版，拍板 1.3）。
-        livePromptProgress: null, livePromptTokPerSec: null,
-        httpStatus: null, httpSeconds: null, httpIp: null, httpMethod: null, httpPath: null, httpLocal: null,
-        // P1-4（10-task A-2/A-3）：endpoint 占位 null（GIN 行到达后由状态机
-        // 赋值，空串转 null）；model 占位恒 null（P2-2 起填充）。
-        endpoint: null, model: null,
-        memoryMiB: null, memoryCheckpoints: null,
-        samplerParams: null, samplerChain: null,
-        checkpointCount: null, checkpointSizeMiB: null,
-        graphsReused: null, graphReallocsSame: null, graphReallocsChanged: null,
-        slotId: null, nCtxSlot: null, nKeep: null, initSamplerMs: null,
-        // P2-1（13-task A-3）：slot 选择三字段初始化 null（pending-slot 回填前
-        // 与旧任务同为 null；task-start 无前置 selected 时保持 null 不猜，SM-9）。
-        slotReason: null, fSim: null, fKeep: null,
-        cachedTokens: null,
-        createdTs: now,
-      }
-      this.tasks.set(taskId, task)
+  /**
+   * issue #10：上游 taskId → 当前实例 id（anomaly 按实例关联用）。
+   * 无内存条目（任务已被清理/未加载）回退上游 id（诚实落库，宁可挂旧实例
+   * 也不丢异常——与 GIN 归属「匹配不到落哨兵」同思路的宽松侧）。
+   */
+  private instanceIdOf(upstreamTaskId: number): number {
+    const mem = this.tasks.get(upstreamTaskId)
+    return mem !== undefined ? (mem.taskInstanceId ?? mem.taskId) : upstreamTaskId
+  }
+
+  /**
+   * Get or create a task record.
+   *
+   * issue #10（任务身份）：tasks Map 以**上游 taskId**为键，值的 taskInstanceId
+   * 承载内部实例 id（tasks.task_id 的真实含义）。同一上游 id 重启后不得覆盖历史：
+   * - 无内存条目：查 DB 当前实例（getCurrentTaskInstance）。DB 有且**非 running**
+   *   （completed/stale = 上一生命周期已结束）→ 重启检测命中，分配新实例 id
+   *   （allocateTaskInstanceId = max+1）、建全新状态对象；DB 有且 running → 复用
+   *   （同生命周期续跑）；DB 无 → 首见，恒等分配（实例 id = 上游 id）。
+   * - 有内存条目：若条目非 running（上一生命周期已结束/置 stale）且本次是
+   *   task-start 语义 → 同样重启检测（DB 当前实例非 running 才换，防重复
+   *   task-start 建第三实例）；running → 直接复用。
+   * 新实例字段全新（endTs/releaseNTokens/HTTP/缓存/进度不继承）。
+   *
+   * **重放防误判**（journal --since 追赶/断连重喂）：重放的 task-start 行 ts
+   * 与已存在实例的活动时间重叠（eventTs ≤ 实例 lastEventTs）——视为同一生命
+   * 周期的重复行，复用旧实例（幂等：状态机重复赋值同值、anomaly 唯一索引去重），
+   * 不新建实例。真正的重启是 ollama 重载后的新时刻（eventTs > lastEventTs）。
+   */
+  getOrCreateTask(taskId: number, eventTs: number | null = null): MemoryTask {
+    const existing = this.tasks.get(taskId)
+    if (existing !== undefined) {
+      // running 条目：同生命周期续跑，直接复用（重复 task-start 不新建实例）。
+      if (existing.status === 'running') return existing
+      // 非 running 条目：仅当本次是 task-start（eventTs 有值且调用方显式传入）
+      // 才做重启检测；其余事件（迟到 GIN 等）仍复用旧对象补字段（幽灵行语义）。
+      if (eventTs === null) return existing
+      return this.restartOrReuse(taskId, existing, eventTs)
     }
+    // 无内存条目：查 DB 当前实例。
+    const cur = getCurrentTaskInstance(this.db, taskId)
+    if (cur !== null && cur.status !== 'running') {
+      // 重放防误判：task-start 的 ts 不晚于旧实例最后活动 → 重放，复用旧实例。
+      if (eventTs !== null && eventTs <= (cur.last_event_ts ?? cur.start_ts)) {
+        const task = this.rowToTask(cur)
+        task.taskInstanceId = cur.task_id
+        task.ollamaTaskId = cur.ollama_task_id ?? cur.task_id
+        this.tasks.set(taskId, task)
+        this.indexInstance(taskId, cur.task_id)
+        return task
+      }
+      // DB 有上一生命周期且已结束 → 重启检测命中：新实例（fresh=false，max+1）。
+      return this.createInstance(taskId, eventTs ?? Date.now(), false)
+    }
+    if (cur !== null) {
+      // DB 有 running 实例（监控重启后加载路径漏接）→ 复用 DB 行。
+      const task = this.rowToTask(cur)
+      task.taskInstanceId = cur.task_id
+      task.ollamaTaskId = cur.ollama_task_id ?? cur.task_id
+      this.tasks.set(taskId, task)
+      this.indexInstance(taskId, cur.task_id)
+      return task
+    }
+    // 首见：恒等分配（实例 id = 上游 id，fresh=true）。
+    return this.createInstance(taskId, eventTs ?? Date.now(), true)
+  }
+
+  /**
+   * issue #10：内存条目非 running 时的重启检测。DB 当前实例（= 内存条目的持久化
+   * 形态）非 running → 分配新实例；否则复用内存条目（防重复 task-start 建第三
+   * 实例——DB 已是 running 说明同生命周期还在跑）。
+   * 重放防误判同 getOrCreateTask：eventTs ≤ 实例最后活动 → 重放，复用旧实例。
+   */
+  private restartOrReuse(taskId: number, existing: MemoryTask, eventTs: number): MemoryTask {
+    const cur = getCurrentTaskInstance(this.db, taskId)
+    if (cur !== null && cur.status === 'running') {
+      // DB 仍 running：内存条目状态滞后（如 scanStale 未及落库），复用内存条目。
+      return existing
+    }
+    // 重放防误判：task-start ts 不晚于旧实例最后活动 → 重放，复用旧实例。
+    if (cur !== null && eventTs <= (cur.last_event_ts ?? cur.start_ts)) {
+      return existing
+    }
+    // DB 无行或已结束 → 新实例（fresh=false，max+1）。
+    return this.createInstance(taskId, eventTs, false)
+  }
+
+  /**
+   * issue #10：新建一个任务实例（全新状态）。实例 id 分配：
+   * - `fresh=true`（首见，DB 无该上游 id 的任何行）：恒等分配（实例 id = 上游 id），
+   *   兼容既有单生命周期行为与测试；
+   * - `fresh=false`（重启检测命中，DB 已有该上游 id 的旧实例）：取
+   *   max(task_id)+1 分配新实例 id（allocateTaskInstanceId）。
+   * 内存 Map 以 taskId（上游 id）为键 set；taskInstanceId 承载实例 id。
+   */
+  private createInstance(taskId: number, now: number, fresh: boolean): MemoryTask {
+    // 实例 id：首见恒等；重启命中取 max+1。
+    const instanceId = fresh ? taskId : allocateTaskInstanceId(this.db)
+    const task: MemoryTask = {
+      taskId: instanceId,
+      startTs: 0, endTs: null, status: 'running',
+      // P0-2: 初始 lastEventTs = 创建时刻（第一条事件到达时；加载路径见 rowToTask）。
+      lastEventTs: now,
+      promptTokens: null, cacheHit: null, cacheNPast: null, cacheSource: null,
+      prefillMs: null, prefillTokens: null, prefillMsPerToken: null, prefillTokPerSec: null,
+      decodeMs: null, decodeTokens: null, decodeMsPerToken: null, decodeTokPerSec: null,
+      totalMs: null, totalTokens: null, truncated: null, releaseNTokens: null,
+      liveGen: null, liveTg: null,
+      // P1-3（09-task A-3）：prefill 实时进度，仅内存字段（与 liveGen/liveTg 并列；
+      // DB 无列、persistTask 不写、schema 不升版，拍板 1.3）。
+      livePromptProgress: null, livePromptTokPerSec: null,
+      httpStatus: null, httpSeconds: null, httpIp: null, httpMethod: null, httpPath: null, httpLocal: null,
+      // P1-4（10-task A-2/A-3）：endpoint 占位 null（GIN 行到达后由状态机
+      // 赋值，空串转 null）；model 占位恒 null（P2-2 起填充）。
+      endpoint: null, model: null,
+      memoryMiB: null, memoryCheckpoints: null,
+      samplerParams: null, samplerChain: null,
+      checkpointCount: null, checkpointSizeMiB: null,
+      graphsReused: null, graphReallocsSame: null, graphReallocsChanged: null,
+      slotId: null, nCtxSlot: null, nKeep: null, initSamplerMs: null,
+      // P2-1（13-task A-3）：slot 选择三字段初始化 null（pending-slot 回填前
+      // 与旧任务同为 null；task-start 无前置 selected 时保持 null 不猜，SM-9）。
+      slotReason: null, fSim: null, fKeep: null,
+      cachedTokens: null,
+      createdTs: now,
+      // issue #10：实例身份字段。
+      taskInstanceId: instanceId,
+      ollamaTaskId: taskId,
+    }
+    this.tasks.set(taskId, task)
+    this.indexInstance(taskId, instanceId)
     return task
   }
 
   /**
    * issue #12（P0-4 精确化批 B-1，04-task 执行书 §三 B-1）：GIN HTTP 归属
-   * 候选匹配。候选集 httpCandidates 在 release 完成时加入（taskId -> endTs），
-   * 只从"近期 release 且尚未挂 HTTP 字段"的任务里选：
+   * 候选匹配。候选集 httpCandidates 在 release 完成时加入（**实例 id** ->
+   * endTs），只从"近期 release 且尚未挂 HTTP 字段"的任务里选：
    * - 30s 窗（HTTP_CANDIDATE_WINDOW_MS，B-1 定稿）：按 end_ts 匹配，不按
    *   start_ts——GIN 行在 release 之后到达，长推理（分钟级）的 GIN 距开始
    *   可达数分钟，旧规则（start_ts 120s 窗）把"release 仅 1 秒前"的任务排除，
@@ -772,6 +950,10 @@ export class OllamaMonitor extends Service {
    *   者胜，唯一最小才消费；打平保留未归属（不猜）。seconds ≤ 0（复合时长
    *   解析失败）时退化为最近 endTs（B-1 的近因兜底）。
    * - 懒淘汰：超过窗口、任务已不在内存、已挂过 HTTP 字段的候选随手清掉。
+   * issue #10 合并：候选集键是**实例 id**（task.taskId）——tasks Map 以上游
+   *   id 为键，经 instanceUpstream 反查上游 id 再查 tasks；候选实例与上游
+   *   当前实例不一致（同上游 id 重启换实例）→ 懒淘汰，旧实例的迟到 GIN
+   *   不落到新实例名下。
    */
   matchHttpCandidate(ts: number | null, seconds: number): MemoryTask | null {
     if (ts === null) return null
@@ -780,8 +962,11 @@ export class OllamaMonitor extends Service {
     const live: { task: MemoryTask; endTs: number }[] = []
     for (const [id, endTs] of this.httpCandidates) {
       if (now - endTs > HTTP_CANDIDATE_WINDOW_MS) { this.httpCandidates.delete(id); continue }
-      const task = this.tasks.get(id)
-      if (task === undefined || task.httpStatus !== null) { this.httpCandidates.delete(id); continue }
+      // issue #10：键是实例 id——反查上游 id 再查 tasks Map；条目已不是
+      // 该实例（任务被清理/重启换实例）→ 候选作废。
+      const upstreamId = this.instanceUpstream.get(id)
+      const task = upstreamId !== undefined ? this.tasks.get(upstreamId) : undefined
+      if (task === undefined || task.taskId !== id || task.httpStatus !== null) { this.httpCandidates.delete(id); continue }
       live.push({ task, endTs })
     }
     if (live.length === 0) return null
@@ -815,9 +1000,52 @@ export class OllamaMonitor extends Service {
   }
 
   /**
-   * P0-4 A-1：prompt-mem 匹配——取 start_ts 在 ts 前 2 分钟窗内、start_ts
-   * 最大的待匹配任务（this.unmatched，task-start 加入、加载路径只纳入
-   * running、cleanupTimer 同步清理）。
+   * issue #10 审查修复（低风险）：维护实例 id → 上游 id 反查索引（与
+   * tasks Map 同步）。重启换实例时同一上游 id 的旧索引项被新实例覆盖
+   * （Map.set 同键覆盖）——cleanup 反查只关心当前实例，旧实例行不在内存、
+   * 本就不该被 cleanup 删条目，覆盖语义正确。
+   */
+  private indexInstance(upstreamId: number, instanceId: number): void {
+    this.instanceUpstream.set(instanceId, upstreamId)
+  }
+
+  /**
+   * tasks 层保留期清理（cleanupTimer 编排的 tasks 分支，抽成方法供测试直调）：
+   * - issue #2：删除+取 id 合并为一条 DELETE RETURNING
+   *   （deleteOldTasksReturningIds，单变量绑定、行数无上限；旧
+   *   listExpiredTaskIds→deleteOldTasks 两次全量扫描消除，且旧形态在
+   *   大批积压时抛 too many SQL variables 阻断清理）。
+   * - issue #10：返回的 task_id 是**实例 id**（tasks 表主键）——内存 tasks
+   *   Map 以上游 id 为键，经 instanceUpstream 反查索引 O(1) 取上游 id 再删；
+   *   被删的是旧实例（非当前）时索引反查不到（索引只指当前实例），跳过。
+   * - issue #12：被清理实例的 HTTP 归属候选（httpCandidates 同键）同步删除；
+   *   另做窗口兜底淘汰——超过 30s 窗的候选不再可能被匹配到（matchHttpCandidate
+   *   到达时也会逐条懒淘汰），这里把长期无 GIN 到达的残留一并清掉，候选
+   *   规模恒随近期流量、不随历史累积。
+   * 返回被删实例 id 列表（测试/观测用）。
+   */
+  cleanupTasks(): number[] {
+    const taskCutoff = Date.now() - this.taskRetentionMs
+    const expiredIds = deleteOldTasksReturningIds(this.db, taskCutoff)
+    for (const instanceId of expiredIds) {
+      this.httpCandidates.delete(instanceId)
+      const upstreamId = this.instanceUpstream.get(instanceId)
+      if (upstreamId !== undefined) {
+        this.tasks.delete(upstreamId)
+        this.unmatched.delete(upstreamId)
+        this.instanceUpstream.delete(instanceId)
+      }
+    }
+    // issue #12：窗口兜底淘汰（长期无 GIN 到达的残留候选）。
+    for (const [id, endTs] of this.httpCandidates) {
+      if (Date.now() - endTs > HTTP_CANDIDATE_WINDOW_MS) this.httpCandidates.delete(id)
+    }
+    return expiredIds
+  }
+
+  /** Get the most recent task whose start is within a time window before `ts`.
+   *  GIN/prompt-mem lines arrive after release, so match by recency, not status.
+   *
    *
    * issue #12 起 GIN 的 HTTP 归属**不再走这里**（改走 matchHttpCandidate
    * 的 release 候选集），本方法只服务 prompt-mem 行；其 tokens 对齐/指针
@@ -898,6 +1126,8 @@ export class OllamaMonitor extends Service {
     // NOT IN 防误杀"刚加载、还在跑、lastEventTs 还没刷新"的活任务（深度研究书修订 #2）。
     // end_ts 用 start_ts 近似（真实结束时间不可知，意见书 §2.2 已声明语义）。
     try {
+      // issue #10：liveIds 取**实例 id**（task.taskId = 实例 id，与 DB task_id
+      // 同口径；NOT IN 防误杀的是内存里还活着的实例行）。
       const liveIds = [...this.tasks.values()]
         .filter(t => t.status === 'running')
         .map(t => t.taskId)
@@ -921,7 +1151,11 @@ export class OllamaMonitor extends Service {
     if (this.disposed) return
     try {
       upsertTask(this.db, {
+        // issue #10：taskId = 内部实例 id（tasks.task_id）；ollamaTaskId =
+        // 上游 id（ollama_task_id 列）；sourceSession = 本监控进程 bootTs。
         taskId: task.taskId,
+        ollamaTaskId: task.ollamaTaskId ?? task.taskId,
+        sourceSession: this.bootTs,
         startTs: task.startTs,
         endTs: task.endTs,
         status: task.status,
