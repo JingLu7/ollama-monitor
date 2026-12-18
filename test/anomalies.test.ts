@@ -7,7 +7,9 @@
 //    type 过滤 / dayStart-dayEnd 开区间；
 // ⑥ 阶段 2：GET /v1/anomalies 接口（验收 4 数据层）——结构符合《06》四.3、
 //    total 同过滤、type 单值过滤、dayStart/dayEnd 开区间、limit clamp、
-//    非法参数 400、旧路径 404（v1-only）。
+//    非法参数 400、旧路径 404（v1-only）；
+// ⑦ issue #10 审查修复：API 输出 taskId 归一上游 id（queryAnomaliesWithUpstream
+//    join 语义 + /v1/anomalies 归一 + 任务行被清理后回退实例 id）。
 // 载体与 integration.test.ts 同构：mkdtemp 临时库 + HOME 隔离 + 假 webServer。
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { createServer } from 'node:http'
@@ -18,7 +20,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { OllamaMonitor, dispatchRoute } from '../src/host/service.ts'
-import { insertAnomaly, queryAnomalies, countAnomalies, deleteOldTasks, ANOMALY_TASK_ID_UNATTRIBUTED } from '../src/store.ts'
+import { insertAnomaly, queryAnomalies, queryAnomaliesWithUpstream, countAnomalies, deleteOldTasks, upsertTask, ANOMALY_TASK_ID_UNATTRIBUTED } from '../src/store.ts'
 import type { DatabaseSync } from 'node:sqlite'
 
 let dir = ''
@@ -326,5 +328,81 @@ describe('阶段 2：GET /v1/anomalies 接口（验收 4 数据层）', () => {
   it('旧路径 /anomalies 404（v1-only，新接口一律挂 v1）', async () => {
     const r = await get('/api/ollama-monitor/anomalies')
     expect(r.status).toBe(404)
+  })
+})
+
+// ---- issue #10 审查修复：API 输出 taskId 归一上游 id ----
+
+describe('issue #10：anomalies API taskId 归一上游 id', () => {
+  it('queryAnomaliesWithUpstream：join 取 ollama_task_id；任务行被删后 upstream=null', () => {
+    const { svc, root } = freshMonitor('upstream-join')
+    try {
+      const db: DatabaseSync = svc.db
+      // 实例 7001 属上游 70（ollama_task_id=70）；实例 7002 属上游 71。
+      upsertTask(db, { taskId: 7001, ollamaTaskId: 70, startTs: T0, endTs: T0 + 1000, status: 'completed', createdTs: T0, lastEventTs: T0 + 1000 })
+      upsertTask(db, { taskId: 7002, ollamaTaskId: 71, startTs: T0, endTs: T0 + 1000, status: 'completed', createdTs: T0, lastEventTs: T0 + 1000 })
+      insertAnomaly(db, { taskId: 7001, type: 'truncated', ts: T0 + 100, detail: null })
+      insertAnomaly(db, { taskId: 7002, type: 'swa-reprocess', ts: T0 + 200, detail: null })
+      insertAnomaly(db, { taskId: ANOMALY_TASK_ID_UNATTRIBUTED, type: 'http-5xx', ts: T0 + 300, detail: null })
+
+      const rows = queryAnomaliesWithUpstream(db, {})
+      expect(rows.length).toBe(3)
+      const byInst = new Map(rows.map(r => [r.task_id, r]))
+      expect(byInst.get(7001)!.upstream_task_id).toBe(70)
+      expect(byInst.get(7002)!.upstream_task_id).toBe(71)
+      // 无归属哨兵 -1：无任务行可 join → upstream=null（路由回退实例 id，
+      // 但 -1 在 UI 置灰不可点，回退值不外显）。
+      expect(byInst.get(ANOMALY_TASK_ID_UNATTRIBUTED)!.upstream_task_id).toBeNull()
+      // 过滤条件与 queryAnomalies 同构（total 同源承诺）。
+      expect(queryAnomaliesWithUpstream(db, { type: 'truncated' }).length).toBe(1)
+      expect(queryAnomaliesWithUpstream(db, { dayStart: T0 + 150 }).length).toBe(2)
+      expect(queryAnomaliesWithUpstream(db, { dayEnd: T0 + 150 }).length).toBe(1)
+
+      // 任务行被保留期清理删除 → anomalies 行存活（《06》四.1 不加外键），
+      // join 落 null（路由层回退输出实例 id）。
+      deleteOldTasks(db, T0 + 2000)
+      const after = queryAnomaliesWithUpstream(db, {})
+      expect(after.length).toBe(3) // anomalies 行不因任务删除而消失
+      const orphan = after.find(r => r.task_id === 7001)!
+      expect(orphan.upstream_task_id).toBeNull()
+    } finally {
+      try { svc.disposed = true } catch { /* ignore */ }
+      try { root.fiber.dispose() } catch { /* ignore */ }
+    }
+  })
+
+  it('GET /v1/anomalies：存储存实例 id、API 输出归一上游 id', async () => {
+    const { svc, root } = freshMonitor('upstream-route')
+    let server: Server | null = null
+    try {
+      // 实例 8001（上游 80）与实例 8002（上游 81）各一条 truncated。
+      upsertTask(svc.db, { taskId: 8001, ollamaTaskId: 80, startTs: T0, endTs: T0 + 1000, status: 'completed', createdTs: T0, lastEventTs: T0 + 1000 })
+      upsertTask(svc.db, { taskId: 8002, ollamaTaskId: 81, startTs: T0, endTs: T0 + 1000, status: 'completed', createdTs: T0, lastEventTs: T0 + 1000 })
+      insertAnomaly(svc.db, { taskId: 8001, type: 'truncated', ts: T0 + 100, detail: 'd1' })
+      insertAnomaly(svc.db, { taskId: 8002, type: 'truncated', ts: T0 + 200, detail: 'd2' })
+      // 存储层原样行：task_id 仍是实例 id（store 层语义不变）。
+      const rawRows = queryAnomalies(svc.db, { type: 'truncated' })
+      expect(rawRows.map(r => r.task_id).sort()).toEqual([8001, 8002])
+
+      server = createServer((req, res) => dispatchRoute(req, res, {
+        db: svc.db, busy: svc.busy, retentionMs: svc.retentionMs,
+        rowToTask: (row) => svc.rowToTask(row),
+      }))
+      server.listen(0, '127.0.0.1')
+      await once(server, 'listening')
+      const addr = server.address()
+      const port = typeof addr === 'object' && addr !== null ? addr.port : 0
+      const res = await fetch(`http://127.0.0.1:${port}/api/ollama-monitor/v1/anomalies?type=truncated`)
+      expect(res.status).toBe(200)
+      const body = await res.json() as { anomalies: { taskId: number; detail: string | null }[]; total: number }
+      // API 输出 taskId = 上游 id（80/81），不是实例 id（8001/8002）——
+      // 与 SSE/Task 对象同口径（《06》taskId 语义加注）。
+      expect(body.anomalies.map(a => a.taskId).sort()).toEqual([80, 81])
+      expect(body.total).toBe(2)
+    } finally {
+      if (server) server.close()
+      try { svc.disposed = true } catch { /* ignore */ }
+      try { root.fiber.dispose() } catch { /* ignore */ }
+    }
   })
 })
