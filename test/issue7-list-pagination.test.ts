@@ -381,37 +381,55 @@ describe('I7-7 合并去重（mergeTasks）', () => {
 })
 
 describe('I7-8 筛选切换（listFilterParams）', () => {
+  // 合并 main 的 issue #5 后口径：listFilterParams 委托 buildDayFilterWindow
+  // （唯一换算点，与 anomaly-list 共用）——日期按本地日历构造（vitest
+  // TZ=Asia/Shanghai 固定）、反向区间返回 null（调用方不发请求）、
+  // 下钻锚点相符时附加 timeBy=end + status=completed。
   const NOW = new Date('2026-12-17T10:00:00+08:00').getTime()
 
-  it('today：dayStart=今天 0 点、dayEnd=+24h（自然日口径）', () => {
-    const p = listFilterParams('today', { start: '', end: '' }, NOW)
+  it('today：dayStart=今天 0 点、dayEnd=次日 0 点（日历进位）', () => {
+    const p = listFilterParams('today', { start: '', end: '' }, NOW)!
     const d = new Date(NOW); d.setHours(0, 0, 0, 0)
     expect(p.get('dayStart')).toBe(String(d.getTime()))
-    expect(p.get('dayEnd')).toBe(String(d.getTime() + 24 * 3600 * 1000))
+    expect(p.get('dayEnd')).toBe(String(new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1).getTime()))
     expect(p.get('limit')).toBe(String(PAGE_SIZE))
   })
 
   it('week：dayStart=now-7×24h（滚动窗，与旧面板同口径）', () => {
-    const p = listFilterParams('week', { start: '', end: '' }, NOW)
+    const p = listFilterParams('week', { start: '', end: '' }, NOW)!
     expect(p.get('dayStart')).toBe(String(NOW - 7 * 24 * 3600 * 1000))
     expect(p.get('dayEnd')).toBeNull()
   })
 
-  it('custom：起止日期转 ms（end 含当天 → +24h 开区间）', () => {
-    const p = listFilterParams('custom', { start: '2026-12-01', end: '2026-12-03' }, NOW)
-    expect(p.get('dayStart')).toBe(String(new Date('2026-12-01').getTime()))
-    expect(p.get('dayEnd')).toBe(String(new Date('2026-12-03').getTime() + 24 * 3600 * 1000))
+  it('custom：起止日期按本地日历转 ms（end 含当天 → 次日 0 点开区间）', () => {
+    const p = listFilterParams('custom', { start: '2026-12-01', end: '2026-12-03' }, NOW)!
+    expect(p.get('dayStart')).toBe(String(new Date(2026, 11, 1).getTime()))
+    expect(p.get('dayEnd')).toBe(String(new Date(2026, 11, 4).getTime()))
   })
 
   it('all：无时间过滤', () => {
-    const p = listFilterParams('all', { start: '', end: '' }, NOW)
+    const p = listFilterParams('all', { start: '', end: '' }, NOW)!
     expect(p.get('dayStart')).toBeNull()
     expect(p.get('dayEnd')).toBeNull()
   })
 
-  it('custom 只填了 start：只有 dayStart', () => {
-    const p = listFilterParams('custom', { start: '2026-12-01', end: '' }, NOW)
-    expect(p.get('dayStart')).toBe(String(new Date('2026-12-01').getTime()))
+  it('custom 只填了 start：只有 dayStart（仅填 end 同理由 buildDayFilterWindow 覆盖）', () => {
+    const p = listFilterParams('custom', { start: '2026-12-01', end: '' }, NOW)!
+    expect(p.get('dayStart')).toBe(String(new Date(2026, 11, 1).getTime()))
     expect(p.get('dayEnd')).toBeNull()
+  })
+
+  it('反向区间（start > end）：返回 null——调用方不发请求 + 红字提示', () => {
+    expect(listFilterParams('custom', { start: '2026-12-03', end: '2026-12-01' }, NOW)).toBeNull()
+  })
+
+  it('下钻锚点相符：附加 timeBy=end + status=completed；锚点不符不附加', () => {
+    const anchor = new Date(2026, 11, 1).getTime()
+    const hit = listFilterParams('custom', { start: '2026-12-01', end: '2026-12-01' }, NOW, anchor)!
+    expect(hit.get('timeBy')).toBe('end')
+    expect(hit.get('status')).toBe('completed')
+    const miss = listFilterParams('custom', { start: '2026-12-01', end: '2026-12-03' }, NOW, new Date(2026, 11, 5).getTime())!
+    expect(miss.get('timeBy')).toBeNull()
+    expect(miss.get('status')).toBeNull()
   })
 })

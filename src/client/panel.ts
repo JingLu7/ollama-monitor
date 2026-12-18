@@ -9,7 +9,7 @@
  * 已落地（client.js:364/408/454/551），连修复一起搬（1.44 协调口径）。
  */
 import * as React from 'react'
-import { fmtNum, fmtDuration, fmtMiB, fmtTime, fmtDate, dayStart, fmtDateInput, tri } from './format.ts'
+import { fmtNum, fmtDuration, fmtMiB, fmtTime, fmtDate, dayStart, fmtDateInput, buildDayFilterWindow, buildDrillQueryParams, tri } from './format.ts'
 import { journalWarning } from './journal-warning.ts'
 import { DetailView } from './detail.ts'
 import { AnomalyList } from './anomaly-list.ts'
@@ -169,6 +169,14 @@ export function OllamaMonitorPanel() {
   const [selectedTaskId, setSelectedTaskId] = React.useState<number | null>(null);
   const [filter, setFilter] = React.useState<string>('all'); // 'all' | 'today' | 'week' | 'custom'
   const [customRange, setCustomRange] = React.useState<{ start: string; end: string }>({ start: '', end: '' });
+  // issue #5：自定义区间反向（start > end）时置 true——任务列表不查询、
+  // 筛选栏红字提示；anomaly-list 同样忽略时间筛选。
+  const [rangeReversed, setRangeReversed] = React.useState<boolean>(false);
+  // issue #5：统计下钻标记——点「最近 7 天」某日行时置该日的 dayStart，
+  // 任务列表查询改用 timeBy=end（完成时间筛选），与统计 days 按 end_ts
+  // 归天对齐（跨午夜任务从统计下钻才能对上计数）；手动改筛选即清除。
+  // null = 普通筛选（列表默认语义：按开始时间 start_ts）。
+  const [statsDrillDayStart, setStatsDrillDayStart] = React.useState<number | null>(null);
   // P1-5（11-task 阶段 3.1）：面板内视图切换——'tasks' 任务列表（默认）/
   // 'anomalies' 问题清单。复用现有筛选栏/返回逻辑，不新开路由或弹窗
   // （执行书决策 11）。切到清单时停任务列表轮询（省 fetch）。
@@ -234,8 +242,16 @@ export function OllamaMonitorPanel() {
     let alive = true;
     const tick = () => {
       // Build query params based on filter（issue #7：筛选参数变化即分页重置，
-      // 见下方 filterKey 依赖——本 effect 重跑时 tasks/pagination 已清空）。
-      const params = listFilterParams(filter, customRange, Date.now());
+      // 见下方 filterKey 依赖——本 effect 重跑时 tasks/pagination 已清空；
+      // issue #5：换算收口 buildDayFilterWindow，与 anomaly-list 共用同一
+      // 时间边界，本地日历解析、反向区间返回 null 不发请求）。
+      const params = listFilterParams(filter, customRange, Date.now(), statsDrillDayStart);
+      if (params === null) {
+        // 反向区间（start > end）：不发请求（保留上次列表），筛选栏红字提示。
+        setRangeReversed(true);
+        return;
+      }
+      setRangeReversed(false);
       // 轮询刷新 = 第一页（offset=0）；加载更多走独立 fetchMore（不动本请求）。
       params.set('offset', '0');
       const seq = seqRef.current.next();
@@ -286,7 +302,10 @@ export function OllamaMonitorPanel() {
       // 序号作废：effect 重跑后旧请求的迟到响应一律丢弃（双保险）。
       seqRef.current.invalidate();
     };
-  }, [selectedTaskId, filter, customRange, view]);
+    // statsDrillDayStart 进依赖（issue #5）：下钻锚点变化 → 查询列切换
+    // （timeBy=end + status=completed），旧 effect 的在途请求经 cleanup
+    // abort + 序号作废丢弃，新 effect 立即按新窗口重拉。
+  }, [selectedTaskId, filter, customRange, view, statsDrillDayStart]);
 
   // issue #7：切换筛选重置分页——filter/customRange 变化时旧列表属于旧筛选，
   // 混排会串天；分页与「已加载」计数一并清零（在途请求由上方 effect cleanup
@@ -308,7 +327,16 @@ export function OllamaMonitorPanel() {
     const nextOffset = pagination.nextOffset;
     if (nextOffset === null) return;
     setLoadMoreInFlight(true);
-    const params = listFilterParams(filter, customRange, Date.now());
+    // issue #5：与轮询同一换算点（buildDayFilterWindow 收口）——两处分页
+    // 窗口必须一致，否则翻页边界行会丢/重；下钻锚点同带（timeBy=end）。
+    const params = listFilterParams(filter, customRange, Date.now(), statsDrillDayStart);
+    if (params === null) {
+      // 反向区间（点加载更多前用户刚改成倒挂日期）：不发请求，红字提示。
+      setRangeReversed(true);
+      setLoadMoreInFlight(false);
+      return;
+    }
+    setRangeReversed(false);
     params.set('limit', String(PAGE_SIZE));
     params.set('offset', String(nextOffset));
     // review 修复：loadMore 走独立闸门（moreSeqRef），不占轮询序号——
@@ -338,7 +366,9 @@ export function OllamaMonitorPanel() {
         setFreshness(f => applyListOutcome(f, { kind: 'fail', now: Date.now() }));
       })
       .finally(() => setLoadMoreInFlight(false));
-  }, [filter, customRange, loadMoreInFlight, pagination.nextOffset]);
+    // statsDrillDayStart 进依赖：下钻态下加载更多也要带 timeBy=end +
+    // status=completed（与轮询 effect 同窗口），锚点变化后取页口径一致。
+  }, [filter, customRange, loadMoreInFlight, pagination.nextOffset, statsDrillDayStart]);
 
   // P2-2（14-task A-6 / 拍板 #2）：当前驻留快照轮询（ollama /api/ps 代理）。
   // 间隔与面板一致 2s；快照语义（不存 metrics、不做折线）；ollama 不可达
@@ -368,15 +398,29 @@ export function OllamaMonitorPanel() {
   }, [filter]);
 
   // Group tasks by day for the list (must stay before any conditional return: hooks order).
+  // 下钻态（timeBy=end 生效）标记：分组按 endTs 而非 startTs——否则跨午夜
+  // 任务（D-1 日 23:00 开始、D 日 01:00 结束）会挂在「D-1 日」分组头下，
+  // 与点进来的 D 日行矛盾（审查低风险 2；纯展示错位，计数不受影响）。
+  // 判定与轮询 effect 同一函数（buildDrillQueryParams + buildDayFilterWindow），
+  // 两处不漂移。锚点只在点日行（custom）时置位、手改筛选即清除，非 custom
+  // 下锚点恒 null → 本值恒 false，与轮询判定一致。
+  const drillEnd = React.useMemo(() => {
+    if (statsDrillDayStart === null) return false;
+    const w = buildDayFilterWindow(filter, customRange, Date.now());
+    return buildDrillQueryParams(w, statsDrillDayStart) !== null;
+  }, [statsDrillDayStart, filter, customRange]);
+
   const groupedTasks = React.useMemo(() => {
     const groups = new Map<number, ApiTaskClient[]>();
     for (const task of tasks) {
-      const ds = dayStart(task.startTs);
+      // 下钻态按 endTs 分组（查询列同口径）；endTs 为 NULL 的行理论上进不了
+      // timeBy=end 窗口（SQL NULL 比较排除），防御回退 startTs 不丢行。
+      const ds = dayStart(drillEnd && task.endTs !== null ? task.endTs : task.startTs);
       if (!groups.has(ds)) groups.set(ds, []);
       groups.get(ds)!.push(task);
     }
     return [...groups.entries()].sort((a, b) => b[0] - a[0]);
-  }, [tasks]);
+  }, [tasks, drillEnd]);
 
   // Detail view（2026-12-17 修复：不再整页替换，中列显示详情、左右列保留）
 
@@ -427,7 +471,14 @@ export function OllamaMonitorPanel() {
                 borderBottom: '1px solid var(--dsw-alias-border-l1)',
                 fontSize: 11, flexWrap: 'wrap', cursor: 'pointer',
               },
-              onClick: () => { setFilter('custom'); setCustomRange({ start: fmtDateInput(day.dayStart), end: fmtDateInput(day.dayStart) }); },
+              onClick: () => {
+                // issue #5：点统计日行下钻——日期串按浏览器本地日历生成
+                // （fmtDateInput 已修，不再 toISOString 跳天）；同时记录
+                // 下钻锚点，任务列表查询改用 timeBy=end 与统计归天对齐。
+                setFilter('custom');
+                setCustomRange({ start: fmtDateInput(day.dayStart), end: fmtDateInput(day.dayStart) });
+                setStatsDrillDayStart(day.dayStart);
+              },
             },
               h('span', { style: { fontWeight: 600, color: 'var(--dsw-alias-label-primary)', minWidth: 40 } }, fmtDate(day.dayStart)),
               h('span', { style: S.label }, `${day.taskCount}`),
@@ -474,7 +525,9 @@ export function OllamaMonitorPanel() {
         h('span', { style: { fontSize: 12, color: 'var(--dsw-alias-label-secondary)' } }, '筛选:'),
         ...(['all', 'today', 'week', 'custom'] as const).map(f => h('button', {
           key: f,
-          onClick: () => setFilter(f),
+          // issue #5：手动切换筛选清除统计下钻锚点——回列表默认语义（按
+          // start_ts）；点日行下钻是唯一设置 timeBy=end 的入口。
+          onClick: () => { setStatsDrillDayStart(null); setFilter(f); },
           style: {
             padding: '3px 10px', cursor: 'pointer', fontSize: 12, borderRadius: 6,
             background: filter === f ? 'var(--dsw-alias-brand-primary)' : 'var(--dsw-alias-bg-layer-2)',
@@ -485,15 +538,17 @@ export function OllamaMonitorPanel() {
         filter === 'custom' ? h('span', { style: { display: 'flex', gap: 4, alignItems: 'center' } },
           h('input', {
             type: 'date', value: customRange.start,
-            onChange: e => setCustomRange(r => ({ ...r, start: e.target.value })),
+            onChange: e => { setStatsDrillDayStart(null); setCustomRange(r => ({ ...r, start: e.target.value })); },
             style: { fontSize: 12, padding: '2px 6px' },
           }),
           h('span', { style: { color: 'var(--dsw-alias-label-secondary)' } }, '至'),
           h('input', {
             type: 'date', value: customRange.end,
-            onChange: e => setCustomRange(r => ({ ...r, end: e.target.value })),
+            onChange: e => { setStatsDrillDayStart(null); setCustomRange(r => ({ ...r, end: e.target.value })); },
             style: { fontSize: 12, padding: '2px 6px' },
           }),
+          // issue #5：反向区间（start > end）红字提示——不静默倒挂查询。
+          rangeReversed ? h('span', { style: { fontSize: 12, color: 'var(--dsw-alias-state-error-primary)' } }, '开始日期不能晚于结束日期') : null,
         ) : null,
       ),
 

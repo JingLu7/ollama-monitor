@@ -23,6 +23,9 @@
  *   （stale 期间任何失败不会把「过期」清掉）。
  */
 import type { ApiTaskClient } from './styles.ts'
+// issue #5：筛选换算收口点（与 anomaly-list 共用）；listFilterParams 委托它，
+// 保证面板轮询/加载更多与异常清单的时间边界一致。
+import { buildDayFilterWindow, buildDrillQueryParams } from './date-filter.ts'
 
 // ===== 分页 =====
 
@@ -201,22 +204,33 @@ export function fmtFreshnessWarning(f: ListFreshness, now: number): string | nul
 // ===== 筛选切换 =====
 
 /**
- * 筛选参数（dayStart/dayEnd 由面板按 filter 计算）。切换筛选 = 参数变化：
- * 分页必须重置（旧列表属于旧筛选，混排会串天），在途请求必须取消。
- * 纯函数判定「参数是否变化」，面板在 effect 依赖里用。
+ * 列表查询参数（轮询与「加载更多」共用同一换算点——两处分页窗口必须一致，
+ * 否则翻页边界行会丢/重）。换算本体委托 buildDayFilterWindow（issue #5 收口，
+ * 与 anomaly-list 共用：本地日历解析 + 日历进位，不再 new Date(str) 按 UTC、
+ * 不再固定 +24h）；本函数只在其上附加列表机制参数：
+ * - limit=PAGE_SIZE（v1 分页页大小）；
+ * - 统计下钻锚点相符时附加 timeBy=end + status=completed（issue #5，
+ *   判定收口 buildDrillQueryParams，与 computeStats 同口径）；
+ * - offset 由调用方设置（轮询=0，加载更多=nextOffset）。
+ * 返回 null = 反向区间（start > end）：调用方不发请求、筛选栏红字提示
+ * （issue #5：不静默倒挂查询）。
  */
-export function listFilterParams(filter: string, customRange: { start: string; end: string }, now: number): URLSearchParams {
+export function listFilterParams(
+  filter: string,
+  customRange: { start: string; end: string },
+  now: number,
+  drillDayStart: number | null = null,
+): URLSearchParams | null {
+  const win = buildDayFilterWindow(filter, customRange, now);
+  if (win.invalid === true) return null;
   const params = new URLSearchParams();
   params.set('limit', String(PAGE_SIZE));
-  if (filter === 'today') {
-    const d = new Date(now); d.setHours(0, 0, 0, 0);
-    params.set('dayStart', String(d.getTime()));
-    params.set('dayEnd', String(d.getTime() + 24 * 3600 * 1000));
-  } else if (filter === 'week') {
-    params.set('dayStart', String(now - 7 * 24 * 3600 * 1000));
-  } else if (filter === 'custom' && customRange.start) {
-    params.set('dayStart', String(new Date(customRange.start).getTime()));
-    if (customRange.end) params.set('dayEnd', String(new Date(customRange.end).getTime() + 24 * 3600 * 1000));
+  if (win.dayStart !== undefined) params.set('dayStart', String(win.dayStart));
+  if (win.dayEnd !== undefined) params.set('dayEnd', String(win.dayEnd));
+  const drill = buildDrillQueryParams(win, drillDayStart);
+  if (drill !== null) {
+    params.set('timeBy', drill.timeBy);
+    params.set('status', drill.status);
   }
   return params;
 }

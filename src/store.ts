@@ -604,21 +604,36 @@ export function insertRawLine(db: DatabaseSync, taskId: number, ts: number | nul
  * 分支把已存在任务的 startTs 刷成 event.ts），已读行可能被上移的行挤出
  * 窗口造成短暂重叠/顺序变化，下个轮询周期收敛，client 端 mergeTasks
  * 去重兜住重复（不是数据丢失）。
+ *
+ * 时间窗列（issue #5）：timeBy='start'（默认，原语义）dayStart/dayEnd 过滤
+ * start_ts；timeBy='end' 过滤 end_ts（完成时间筛选——统计 days 按 end_ts
+ * 归天，跨午夜任务从统计下钻用 'end' 才能与统计计数对齐；运行中任务
+ * end_ts 为 NULL，SQL 比较天然排除，不另写 IS NOT NULL）。只切换窗口落在
+ * 哪一列，不附加「只看已完成」语义（timeBy='end' 且无时间窗时行为与默认
+ * 完全一致）。
+ *
+ * stale 口径（审查修复 finding 1）：scanStale 置 stale 时写 endTs=
+ * lastEventTs，stale 行 end_ts 会落进 timeBy='end' 窗口——而 computeStats
+ * 只统计 status='completed'。store 层保持「只切列」通用语义，口径对齐由
+ * 调用方负责：面板统计下钻经 buildDrillQueryParams 同时带 timeBy=end 与
+ * status=completed（src/client/date-filter.ts），列表/total 与统计行同口径。
  */
 export function queryTasks(
   db: DatabaseSync,
-  { limit = 100, offset = 0, dayStart = null, dayEnd = null, status = null }: {
+  { limit = 100, offset = 0, dayStart = null, dayEnd = null, status = null, timeBy = 'start' }: {
     limit?: number
     offset?: number
     dayStart?: number | null
     dayEnd?: number | null
     status?: string | null
+    timeBy?: 'start' | 'end'
   } = {},
 ): TaskRow[] {
+  const tsCol = timeBy === 'end' ? 'end_ts' : 'start_ts'
   let sql = 'SELECT * FROM tasks WHERE 1=1'
   const params: SQLInputValue[] = []
-  if (dayStart !== null) { sql += ' AND start_ts >= ?'; params.push(dayStart) }
-  if (dayEnd !== null) { sql += ' AND start_ts < ?'; params.push(dayEnd) }
+  if (dayStart !== null) { sql += ` AND ${tsCol} >= ?`; params.push(dayStart) }
+  if (dayEnd !== null) { sql += ` AND ${tsCol} < ?`; params.push(dayEnd) }
   if (status !== null) { sql += ' AND status = ?'; params.push(status) }
   sql += ' ORDER BY start_ts DESC, task_id DESC LIMIT ? OFFSET ?'
   params.push(limit, offset)
@@ -632,16 +647,18 @@ export function queryTasks(
  */
 export function countTasks(
   db: DatabaseSync,
-  { dayStart = null, dayEnd = null, status = null }: {
+  { dayStart = null, dayEnd = null, status = null, timeBy = 'start' }: {
     dayStart?: number | null
     dayEnd?: number | null
     status?: string | null
+    timeBy?: 'start' | 'end'
   } = {},
 ): number {
+  const tsCol = timeBy === 'end' ? 'end_ts' : 'start_ts'
   let sql = 'SELECT COUNT(*) FROM tasks WHERE 1=1'
   const params: SQLInputValue[] = []
-  if (dayStart !== null) { sql += ' AND start_ts >= ?'; params.push(dayStart) }
-  if (dayEnd !== null) { sql += ' AND start_ts < ?'; params.push(dayEnd) }
+  if (dayStart !== null) { sql += ` AND ${tsCol} >= ?`; params.push(dayStart) }
+  if (dayEnd !== null) { sql += ` AND ${tsCol} < ?`; params.push(dayEnd) }
   if (status !== null) { sql += ' AND status = ?'; params.push(status) }
   const row = db.prepare(sql).get(...params) as { 'COUNT(*)': number } | undefined
   return row?.['COUNT(*)'] ?? 0
@@ -981,6 +998,14 @@ export function queryCacheSaveStats(
 /**
  * Delete tasks older than cutoff. Returns count of deleted tasks.
  *
+ * issue #2：删除直接按 end_ts 条件进行（不再先 SELECT 再按 id 逐个绑定 IN
+ * 删除）——旧实现每个 id 占一个 SQL 变量，SQLite 参数上限（SQLite ≤32766、
+ * node:sqlite 报 SQLITE_MAX_VARIABLE_NUMBER）在停机积压/缩短保留期攒出大批
+ * 过期任务时抛 "too many SQL variables"，清理被阻断且下一轮仍选中整批、
+ * 永远删不动。新实现单条 DELETE 只绑一个 cutoff 变量，行数无上限；返回
+ * changes 即实际删除数（DELETE RETURNING task_id 同语句返回被删 id，
+ * cleanupTimer 用它做内存同步，不再先扫一遍）。
+ *
  * P1-6（12-task A-2）语义收窄：**只删 tasks 行，不再级联删 task_raw**。
  * task_raw 改由 deleteOldRaw 按行 ts 独立清理（过期且无未结束父任务的行才删，
  * issue #1 后含任务行已删的孤儿行）——若继续级联，任务按 taskRetentionDays
@@ -988,12 +1013,24 @@ export function queryCacheSaveStats(
  * running 任务（end_ts NULL）永不清理。
  */
 export function deleteOldTasks(db: DatabaseSync, cutoffTs: number): number {
-  const old = db.prepare('SELECT task_id FROM tasks WHERE end_ts IS NOT NULL AND end_ts < ?').all(cutoffTs) as { task_id: number }[]
-  if (old.length === 0) return 0
-  const ids = old.map(r => r.task_id)
-  const placeholders = ids.map(() => '?').join(',')
-  db.prepare(`DELETE FROM tasks WHERE task_id IN (${placeholders})`).run(...ids)
-  return ids.length
+  const info = db.prepare('DELETE FROM tasks WHERE end_ts IS NOT NULL AND end_ts < ?').run(cutoffTs)
+  return Number(info.changes)
+}
+
+/**
+ * issue #2：删除早于 cutoff 的任务并返回被删任务的 id（供 cleanupTimer
+ * 删除成功后同步内存 tasks Map 与 unmatched 集合）。与 deleteOldTasks 同一
+ * 判据（end_ts IS NOT NULL AND end_ts < ?），同一语句 DELETE RETURNING
+ * task_id 返回全部被删 id——单变量绑定，行数无上限，无参数上限风险。
+ *
+ * 与 deleteOldTasks 分开两个函数：deleteOldTasks 是 store.js 垫片既有导出、
+ * 被既有测试直接调用（签名 number 不变）；返回 id 列表的新能力由本函数承担，
+ * cleanupTimer 改用本函数（一次扫描 = 删除 + 拿 id，消除旧实现
+ * listExpiredTaskIds 先扫一遍再删的重复扫描）。
+ */
+export function deleteOldTasksReturningIds(db: DatabaseSync, cutoffTs: number): number[] {
+  const rows = db.prepare('DELETE FROM tasks WHERE end_ts IS NOT NULL AND end_ts < ? RETURNING task_id').all(cutoffTs) as { task_id: number }[]
+  return rows.map(r => r.task_id)
 }
 
 /**
@@ -1031,8 +1068,9 @@ export function deleteOldRaw(db: DatabaseSync, rawCutoffTs: number): number {
 
 /**
  * P0-4 A-4：列出将被保留期清理的任务 id（end_ts 非空且早于 cutoff）。
- * cleanupTimer 先调本函数拿 ids，再 deleteOldTasks 删 DB 行，最后按 ids
- * 同步清理内存 tasks Map 与 unmatched 集合（B2：内存 Map 只进不出的无界增长）。
+ * 保留为只读预演/观测接口；cleanupTimer 的删除+取 id 已改走
+ * deleteOldTasksReturningIds（issue #2：单条 DELETE RETURNING，一次扫描，
+ * 不再先扫一遍再删）。running 任务（end_ts NULL）永不被列出。
  */
 export function listExpiredTaskIds(db: DatabaseSync, cutoffTs: number): number[] {
   const rows = db.prepare('SELECT task_id FROM tasks WHERE end_ts IS NOT NULL AND end_ts < ?').all(cutoffTs) as { task_id: number }[]
