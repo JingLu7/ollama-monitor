@@ -169,12 +169,6 @@ export class OllamaMonitor extends Service {
   private cordisCtx: Context
   /** Current task receiving sampler-params lines (no taskId on those lines). */
   currentTaskId: number | null = null
-  /**
-   * P0-4 A-2：本行原始日志的归属覆盖。GIN/prompt-mem 匹配成功时置为匹配
-   * 到的 taskId（processLine 末尾统一消费并复位）；其余行为 null（按
-   * currentTaskId 落）。匹配不到时保持 null → 无主行诚实丢弃，不落错任务。
-   */
-  rawLineTaskId: number | null = null
   /** Disposed flag. */
   disposed = false
   /**
@@ -677,15 +671,35 @@ export class OllamaMonitor extends Service {
     // 无历史价值；进度只存内存，由路由层 mergeLiveProgress 合并给前端。
     const skipPersist = event.kind === 'prompt-progress'
     if (task !== null && !skipPersist) this.persistTask(task)
-    // P0-4 A-2：原始行归属 = 匹配结果 ?? currentTaskId；匹配不到则不落
-    // 原始行（无主行诚实丢弃，比落错好，执行书 §二 A-2）。非 GIN/prompt-mem
-    // 行（sampler 参数行等）仍按 currentTaskId 落。
+    // 原始行归属（issue #11，三级优先；issue #10 合并后按实例 id 落库）：
+    // ① 显式 ID 行（event.taskId 非 null，如 task-start/release/eval/total）：
+    //    经 instanceIdOf 解析为当前实例 id 落库。release 行自带 `task N`，
+    //    而 release 完成即清 currentTaskId（P0-4 A-1，防后续无主行落错任务）
+    //    ——若沿用旧链「匹配 ?? currentTaskId」，release 行会因 currentTaskId
+    //    已清而变无主、被丢弃，详情缺结束证据。event.taskId 是本行自带的
+    //    权威归属，优先。
+    // ② 匹配成功的上下文行（GIN/prompt-mem，taskId 恒 null）：落匹配任务
+    //    result.rawLineTaskId（P0-4 A-2；已是实例 id，ctx.rawTaskIdOf 转换）。
+    // ③ 其余上下文行（sampler 参数行、GET 等：无显式 ID 且未匹配）：回退
+    //    currentTaskId 解析的当前实例 id；为 null 则无主、诚实丢弃（不落错
+    //    任务，执行书 §二 A-2）。
+    // ①②互斥：带 taskId 的行不会进 GIN/prompt-mem 匹配分支，result.rawLineTaskId
+    // 恒 null，两级不会同时命中。
     // P1-3：prompt-progress 同样跳过 raw（skipPersist 复用，两处都跳过）。
-    // issue #10：raw 按**实例 id**关联——currentTaskId 是上游 id（无主行归属），
-    // 转当前实例 id 落 task_raw；匹配结果（result.rawLineTaskId）已是实例 id
-    // （state-machine 侧经 ctx.rawTaskIdOf 转换）。无当前实例（currentTaskId
-    // 对应任务已被清理）→ 不落（诚实丢弃）。
-    let rawTaskId: number | null = result.rawLineTaskId
+    // issue #10 合并（issue #11 三级链 × 实例 id 键空间）：三级都解析成
+    // **实例 id** 再落 task_raw（tasks 表主键/raw/anomaly 同口径）。
+    // - ① 显式 ID 行：event.taskId 是上游 id → instanceIdOf 转当前实例。
+    //   重启换实例后，迟到显式行（旧实例的 release/eval 补拉等）落 DB 当前
+    //   实例（= 新实例）——旧实例已结束，迟到行无法证明属于旧实例；按上游
+    //   id 直落反而会把上游 id 写进新实例命名空间（恒等分配外首见即新 id）。
+    // - ② 匹配结果 result.rawLineTaskId 已是实例 id（ctx.rawTaskIdOf 转换），直落。
+    // - ③ currentTaskId 是上游 id（无主行归属）→ 转当前实例 id；无当前实例
+    //   （任务已被清理）→ 不落（诚实丢弃）。
+    let rawTaskId: number | null = event.taskId !== null
+      ? this.instanceIdOf(event.taskId)
+      : result.rawLineTaskId !== null
+        ? result.rawLineTaskId
+        : null
     if (rawTaskId === null && this.currentTaskId !== null) {
       const cur = this.tasks.get(this.currentTaskId)
       rawTaskId = cur !== undefined ? (cur.taskInstanceId ?? cur.taskId) : null
@@ -695,7 +709,6 @@ export class OllamaMonitor extends Service {
         console.error('ollama-monitor: insertRawLine failed:', error instanceof Error ? error.message : String(error))
       }
     }
-    this.rawLineTaskId = null
 
     // P1-5（11-task 阶段 1.2，《06》四）：事件到达即写 anomalies（三类）。
     // 写入时机=事件到达即写（each event → one insert），不做批处理、不做
