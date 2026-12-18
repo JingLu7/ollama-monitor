@@ -1,39 +1,27 @@
-// 回归对比 3a（执行书 A-6）：同一批 fixture 分别喂迁移前 parser.js（git 基线
-// 2c00c4c 取出，04-task 改后、垫片改前的版本）与迁移后 src/parser.ts，输出
-// 逐字段全等。对比函数用深度研究书 §七的 deepEq（Number.isNaN + Object.is），
-// 禁 JSON.stringify 全等（NaN → null 误判一致，讨论书 §三.4 第 4 条）。
+// 回归对比 3a（执行书 A-6）：同一批 fixture 分别喂迁移前 parser.js（版本化
+// 基线 fixture，内容 = git 基线 2c00c4c:parser.js，04-task 改后、垫片改前的
+// 版本）与迁移后 src/parser.ts，输出逐字段全等。对比函数用深度研究书 §七的
+// deepEq（Number.isNaN + Object.is），禁 JSON.stringify 全等（NaN → null
+// 误判一致，讨论书 §三.4 第 4 条）。
 //
-// 基线文件 .tmp/parser-baseline.js 由 `git show 2c00c4c:parser.js` 提取；
-// .tmp/ 在 .gitignore，不入版本库。若基线文件缺失则跳过（不阻塞），但执行
-// 阶段必须保证基线在位（A-0 已建基线 commit）。
+// 基线 fixture 在 test/baseline/parser-baseline.mjs（issue #3：原方案从
+// git 历史提取到 .tmp/，浅克隆/CI 拿不到基线 commit，且 .tmp/ 不在版本库，
+// 全新检出必失败）。改为版本化 fixture 后：浅克隆、CI、Windows 检出都能跑，
+// 不依赖 git 历史与网络。文件头注释钉死来源 commit，更新基线需显式重导。
 import { describe, it, expect } from 'vitest'
-import { readFileSync, existsSync, mkdirSync, writeFileSync } from 'node:fs'
-import { execFileSync } from 'node:child_process'
+import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { dirname, join } from 'node:path'
 import { parseLine as parseLineNew, parseTimestamp as parseTimestampNew, parseLines as parseLinesNew } from '../src/parser.ts'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const root = join(here, '..')
-const baselinePath = join(root, '.tmp', 'parser-baseline.js')
+const baselinePath = join(here, 'baseline', 'parser-baseline.mjs')
 
-// 基线文件缺失时自动从 git 提取（issue #3：全新检出 CI 上 .tmp/ 不在版本库）。
-// 基线 commit 2c00c4c 在版本历史里，git show 即可重建；提取失败才报缺失。
-function ensureBaseline(): void {
-  if (existsSync(baselinePath)) return
-  try {
-    mkdirSync(join(root, '.tmp'), { recursive: true })
-    const content = execFileSync('git', ['show', '2c00c4c:parser.js'], {
-      cwd: root,
-      encoding: 'utf8',
-      maxBuffer: 16 * 1024 * 1024,
-    })
-    writeFileSync(baselinePath, content)
-  } catch {
-    /* 提取不了就留给「基线文件在位」用例报错 */
-  }
+// 版本化基线（来源 2c00c4c:parser.js，已审阅入库）。
+function loadBaseline(): Promise<typeof import('../src/parser.ts')> {
+  return import(baselinePath) as Promise<typeof import('../src/parser.ts')>
 }
-ensureBaseline()
 
 // deepEq：逐字段全等，NaN 用 Number.isNaN 判等（NaN==NaN 视为一致），
 // 其余用 Object.is（区分 +0/-0，且不做 JSON 序列化的 null 误判）。
@@ -72,7 +60,7 @@ const NOW = new Date(2026, 11, 14, 12, 0, 0)
 // fixture 批次：kinds.log（21 kind 正例 + gin 时长分支 + 缺陷 B 行）、
 // defects.log（ts=null、NaN、大写指针、缺陷 B 行）、cn-timestamp.log（01-task 沿用）。
 const batches: string[] = ['kinds.log', 'defects.log', 'cn-timestamp.log'].flatMap((f) =>
-  readFileSync(join(root, 'fixtures', f), 'utf8').trimEnd().split('\n'),
+  readFileSync(join(root, 'fixtures', f), 'utf8').trimEnd().split(/\r?\n/),
 )
 
 // 额外畸形/边界行（不抛异常 + null 行为一致）。
@@ -91,12 +79,15 @@ const extraLines = [
 ]
 
 describe('3a 回归对比：迁移前 parser.js（基线）vs 迁移后 src/parser.ts 逐字段全等', () => {
-  it('基线文件在位（git 2c00c4c 提取）', () => {
-    expect(existsSync(baselinePath), `.tmp/parser-baseline.js 缺失，先跑 git show 2c00c4c:parser.js`).toBe(true)
+  it('基线 fixture 在位且可导入（版本化 test/baseline/parser-baseline.mjs）', async () => {
+    const mod = await loadBaseline()
+    expect(typeof mod.parseLine).toBe('function')
+    expect(typeof mod.parseTimestamp).toBe('function')
+    expect(typeof mod.parseLines).toBe('function')
   })
 
   it('parseLine 对全部 fixture 行 + 边界行输出全等', async () => {
-    const { parseLine: parseLineOld } = await import(baselinePath)
+    const { parseLine: parseLineOld } = await loadBaseline()
     let mismatches = 0
     const firstFew: string[] = []
     for (const line of [...batches, ...extraLines]) {
@@ -111,7 +102,7 @@ describe('3a 回归对比：迁移前 parser.js（基线）vs 迁移后 src/pars
   })
 
   it('parseTimestamp 对全部 fixture 行输出全等', async () => {
-    const { parseTimestamp: parseTimestampOld } = await import(baselinePath)
+    const { parseTimestamp: parseTimestampOld } = await loadBaseline()
     let mismatches = 0
     for (const line of [...batches, ...extraLines]) {
       if (!deepEq(parseTimestampOld(line, NOW), parseTimestampNew(line, NOW))) mismatches++
@@ -120,7 +111,7 @@ describe('3a 回归对比：迁移前 parser.js（基线）vs 迁移后 src/pars
   })
 
   it('parseLines 对混合批次输出全等（丢 null 行为一致）', async () => {
-    const { parseLines: parseLinesOld } = await import(baselinePath)
+    const { parseLines: parseLinesOld } = await loadBaseline()
     const mixed = [...batches, ...extraLines]
     expect(deepEq(parseLinesOld(mixed, NOW), parseLinesNew(mixed, NOW))).toBe(true)
   })
