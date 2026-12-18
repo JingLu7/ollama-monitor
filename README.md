@@ -1,8 +1,8 @@
 # ollama-monitor
 
-DSH（DeepSeek Harness）客户端插件：在 DSH 侧边栏里实时监控本机 Ollama 的推理任务。每个推理请求是一个监控对象，从开始到结束跟踪完整生命周期——prompt 大小、缓存命中、prefill/decode 速度与耗时、内存、HTTP 来源、是否截断，全部可见、可查、可导出。
+DSH（DeepSeek Harness）客户端插件：在 DSH 侧边栏里实时监控本机 Ollama 的推理任务。每个推理请求是一个监控对象，从开始到结束跟踪完整生命周期——prompt 大小、缓存命中、prefill/decode 速度与耗时、内存、HTTP 来源、是否截断，全部可见、可查（数据接口见[数据接口规格](docs/spec/06-数据接口规格.md)；任务明细导出接口尚在路线图，当前可查不可导出）。
 
-**只读不改**：插件跟随 ollama 的 journal 日志、解析、存储、展示，不动 ollama 的配置、不发请求、不干预推理。
+**只读不改**：插件跟随 ollama 的 journal 日志、解析、存储、展示，不动 ollama 的配置、不干预推理。对 ollama 服务只有一种 HTTP 调用：「当前驻留」卡片经 host 代理 `GET /api/ps` 做只读快照（不写、不触发推理）。
 
 ## 文档
 
@@ -34,6 +34,7 @@ Host 注册 `/api/ollama-monitor` 前缀路由，新接口一律挂 `/v1/`（旧
 - `GET /api/ollama-monitor/v1/tasks/<id>` — 单任务详情 + 原始日志行
 - `GET /api/ollama-monitor/v1/stats` — 今日统计 + 按天聚合 + bySlot
 - `GET /api/ollama-monitor/v1/events` — SSE 事件流（task-start/task-end/anomaly，支持 Last-Event-ID 断线续传）
+- `GET /api/ollama-monitor/ps` — 当前驻留快照（host 代理 ollama `GET /api/ps`，只读；面板每 2 秒轮询）
 
 字段定义与参数约定见[数据接口规格](docs/spec/06-数据接口规格.md)。
 
@@ -43,7 +44,8 @@ Host 注册 `/api/ollama-monitor` 前缀路由，新接口一律挂 `/v1/`（旧
 pnpm install --frozen-lockfile
 pnpm run typecheck   # tsc 类型检查
 pnpm run build       # tsdown 构建到 lib/
-pnpm test            # vitest 全量测试（不依赖本机 ollama/journalctl，干净检出可过）
+pnpm test            # vitest 默认套件（不依赖本机 ollama/journalctl/git 历史/网络，干净检出可过）
+pnpm run test:journal-replay  # 显式集成：真实 journal 回放（需 systemd 主机 + ollama 单元 + 读取权限，不进默认套件）
 ```
 
 测试分三层（纯函数 / 存储 / Host 集成），用例编号与载体见[测试书](docs/spec/05-测试书.md)。
