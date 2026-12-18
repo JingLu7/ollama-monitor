@@ -36,10 +36,11 @@ function seedCompleted(db: DatabaseSync, taskId: number, startTs: number, endTs:
 }
 
 describe('DB-1 openDatabase 新建', () => {
-  it('schema_version=5、四表齐全（meta/tasks/task_raw/metrics）', () => {
+  it('schema_version=6、四表齐全（meta/tasks/task_raw/metrics）', () => {
     const db = freshDb('db1.sqlite')
     const v = db.prepare("SELECT value FROM meta WHERE key='schema_version'").get() as { value: string } | undefined
-    expect(v?.value).toBe('5')
+    // issue #10：SCHEMA_VERSION 5→6（tasks 加 ollama_task_id/source_session 两列）。
+    expect(v?.value).toBe('6')
     const tables = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('meta','tasks','task_raw','metrics') ORDER BY name").all() as { name: string }[]
     expect(tables.map(t => t.name)).toEqual(['meta', 'metrics', 'task_raw', 'tasks'])
     db.close()
@@ -215,8 +216,8 @@ describe('DB-7 schema 迁移（v2 旧库自动加列）', () => {
     expect(row!.status).toBe('running')
     expect(row!.last_event_ts).toBeNull() // 旧行无值，加载路径 rowToTask 用 start_ts 兜底
     const v = db.prepare("SELECT value FROM meta WHERE key='schema_version'").get() as { value: string }
-    // P2-1（13-task）：SCHEMA_VERSION 4→5，v2 旧库打开一次到位升 5。
-    expect(v.value).toBe('5')
+    // issue #10：SCHEMA_VERSION 5→6，v2 旧库打开一次到位升 6。
+    expect(v.value).toBe('6')
     // P2-1（13-task A-3）：v4→v5 三列（slot_reason/f_sim/f_keep）随同一次
     // migrate 落地（DB-7 具体化判据之一；连续打开两遍不重复加列见下）。
     expect(cols.some(c => c.name === 'slot_reason')).toBe(true)
@@ -260,9 +261,9 @@ describe('P1-6 验收 1：v3 旧库升 v4 → metrics 表 + 两条索引、旧�
     expect((db.prepare('SELECT COUNT(*) AS n FROM tasks').get() as { n: number }).n).toBe(1)
     expect((db.prepare('SELECT COUNT(*) AS n FROM task_raw').get() as { n: number }).n).toBe(1)
     const v = db.prepare("SELECT value FROM meta WHERE key='schema_version'").get() as { value: string }
-    // P2-1（13-task）：SCHEMA_VERSION 4→5；v3 旧库打开升 5（含 metrics 表 +
-    // 三列，迁移一次到位）。
-    expect(v.value).toBe('5')
+    // issue #10：SCHEMA_VERSION 5→6；v3 旧库打开升 6（含 metrics 表 +
+    // 三列 + 任务身份两列，迁移一次到位）。
+    expect(v.value).toBe('6')
     // 连跑两遍（二次 open）不报错、数据不变（幂等）。
     db.close()
     const db2 = openDatabase(dbPath)
@@ -540,7 +541,8 @@ describe('P2-1 DB-7 v4→v5 三列迁移', () => {
     expect(cols.some(c => c.name === 'f_sim')).toBe(true)
     expect(cols.some(c => c.name === 'f_keep')).toBe(true)
     const v = db.prepare("SELECT value FROM meta WHERE key='schema_version'").get() as { value: string }
-    expect(v.value).toBe('5')
+    // issue #10：SCHEMA_VERSION 5→6。
+    expect(v.value).toBe('6')
     // 旧数据完整、旧字段不变。
     const row = getTask(db, 1)!
     expect(row.task_id).toBe(1)
