@@ -7,7 +7,7 @@
  */
 import type { DatabaseSync } from 'node:sqlite'
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import { countTasks, getRawLines, getTask, queryTasks, queryAnomalies, countAnomalies, ANOMALY_TASK_ID_UNATTRIBUTED, queryGpuSamples, queryMetrics, queryCachePoolPeaks, queryCacheSaveStats } from '../store.ts'
+import { countTasks, getRawLines, getTask, queryTasks, queryAnomaliesWithUpstream, countAnomalies, ANOMALY_TASK_ID_UNATTRIBUTED, queryGpuSamples, queryMetrics, queryCachePoolPeaks, queryCacheSaveStats, getCurrentTaskInstance } from '../store.ts'
 import { computeStats, queryByEndpoint, querySlowTasks } from '../stats.ts'
 import type { TaskRow, AnomalyType } from '../types.ts'
 import { handleEventsRoute, type EventBus } from './events.ts'
@@ -419,14 +419,22 @@ export function dispatchRoute(req: IncomingMessage, res: ServerResponse, deps: R
       return
     }
     try {
-      const rows = queryAnomalies(db, { limit, offset, type, dayStart, dayEnd })
+      // issue #10 审查修复：anomalies.task_id 存**内部实例 id**（service.ts
+      // recordAnomalies 经 instanceIdOf 落库），但 API 输出的 taskId 必须归一
+      // 为**上游 id**——与 SSE anomaly 事件、Task 对象口径一致（《06》taskId
+      // 语义加注：实例 id 不进 API 输出），否则同一异常在列表与 SSE 两处 id
+      // 不一致、anomaly 点击链路依赖详情路由的实例 id 兜底才碰巧能打开。
+      // join 取 ollama_task_id；任务行已被保留期清理删掉时（LEFT JOIN 落
+      // null）回退实例 id——历史实例 id 单调递增、不会被新任务复用（新实例
+      // 只取 max+1），回退值不会指错任务。
+      const rows = queryAnomaliesWithUpstream(db, { limit, offset, type, dayStart, dayEnd })
       // total = 带同样过滤条件的 count（《06》四.3 计数复用列表 total，与列表
       // 同源；近似值语义同通用约定）。不另建聚合表或缓存。
       const total = countAnomalies(db, { type, dayStart, dayEnd })
       send({
         anomalies: rows.map(r => ({
           id: r.id,
-          taskId: r.task_id,
+          taskId: r.upstream_task_id ?? r.task_id,
           type: r.type,
           ts: r.ts,
           detail: r.detail,
@@ -470,9 +478,15 @@ export function dispatchRoute(req: IncomingMessage, res: ServerResponse, deps: R
     taskId = parseInt(idStr, 10)
     if (isNaN(taskId)) { notFound(versioned); return }
     try {
-      const row = getTask(db, taskId)
+      // issue #10（任务身份）：URL 里的 taskId 优先按**上游 id**解释（列表/
+      // anomaly 点击链路都是上游 id）——先取该上游 id 的当前实例（task_id
+      // 最大）；查不到再按**实例 id**直查（anomalies 表存实例 id，旧实例可能
+      // 已不是当前实例、或上游 id 已被新实例占用导致歧义时兜底）。两者都
+      // 查不到 → 404（与旧行为一致）。
+      let row = getCurrentTaskInstance(db, taskId)
+      if (row === null) row = getTask(db, taskId)
       if (row === null) { notFound(versioned); return }
-      const raw = getRawLines(db, taskId)
+      const raw = getRawLines(db, row.task_id)
       send({ task: rowToTask(row), raw: raw.map(r => ({ ts: r.ts, line: r.line })) })
     } catch (error) {
       sendError(500, { error: error instanceof Error ? error.message : String(error) })
