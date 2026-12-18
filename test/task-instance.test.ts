@@ -211,6 +211,42 @@ describe('TI-2 清理旧实例不误删新实例', () => {
     const raw = s.db.prepare('SELECT COUNT(*) AS n FROM task_raw WHERE task_id = ?').get(rows[0]!.task_id) as { n: number }
     expect(raw.n).toBeGreaterThanOrEqual(1)
   })
+
+  it('cleanupTasks 编排：DELETE RETURNING 删旧实例并经 instanceUpstream 反查同步内存（#2×#10 合并路径）', () => {
+    const s = fresh('ti2b.sqlite')
+    // 上游 9：实例 9（首见恒等）开始→结束，再开始新实例（max+1，running）。
+    feed(s, taskStartLine(9, T0))
+    feed(s, releaseLine(9, T0 + 3 * 60_000, 123))
+    feed(s, taskStartLine(9, T0 + 4 * 60_000))
+    const rows = rowsFor(s.db, 9)
+    expect(rows.length).toBe(2)
+    const [oldRow, newRow] = rows
+    expect(oldRow!.status).toBe('completed')
+    expect(newRow!.status).toBe('running')
+
+    // 把旧实例行改成过期（end_ts 远早于 cutoff=now-30 天，taskRetentionDays
+    // 默认 30），模拟保留期到达。
+    const past = Date.now() - 60 * 24 * 60 * 60_000
+    s.db.prepare('UPDATE tasks SET end_ts = ?, status = ? WHERE task_id = ?').run(past, 'completed', oldRow!.task_id)
+    // unmatched 预置上游 id（模拟 running 待匹配），验证 cleanup 同步移除。
+    s.unmatched.add(9)
+    // 索引现状：首见实例 9 的索引项（9→9）仍在（重启换实例才覆盖）；
+    // 新实例 10 索引 10→9。cleanup 反查以「被删实例 id」为键。
+    expect(s.instanceUpstream.get(oldRow!.task_id)).toBe(9)
+    expect(s.instanceUpstream.get(newRow!.task_id)).toBe(9)
+
+    // 走真实编排方法（cleanupTimer 的 tasks 分支本体）。
+    const deleted = s.cleanupTasks()
+    expect(deleted).toEqual([oldRow!.task_id]) // DELETE RETURNING 返回被删实例 id
+    // DB：旧实例行删掉，新实例行保留。
+    expect(rowsFor(s.db, 9).map(r => r.task_id)).toEqual([newRow!.task_id])
+    // 内存：旧实例 9 是上游 9 的**当前**索引项（首见恒等分配），反查命中 →
+    // tasks/unmatched/索引同步删除；新实例（running）不受影响、仍在内存。
+    expect(s.tasks.get(9)).toBeUndefined()
+    expect(s.unmatched.has(9)).toBe(false)
+    expect(s.instanceUpstream.has(oldRow!.task_id)).toBe(false)
+    expect(s.instanceUpstream.get(newRow!.task_id)).toBe(9)
+  })
 })
 
 // ---- TI-3 重启恢复：监控重启后同 ID 再开始仍分实例 ----
