@@ -4,6 +4,10 @@
 // 模拟不可达分支——真实停服属红线不在测试里做）。
 // 载体：cordis 最小 Context + 真实 OllamaMonitor.handleRoute（deps.ps 接线
 // 走真实路径）；库用 mkdtemp 临时文件；HOME 隔离（《05-测试书》卫生）。
+// issue #3：/ps 测试不再探测本机 ollama（CI/全新检出无 ollama，硬断言
+// available:true 必失败；本机有 ollama 时探测结果又随环境漂移）。改为注入
+// 固定 /api/ps 响应：在线（有模型）/在线（空模型）/离线（fetch 抛错）/
+// deps 缺省（available:false）四种形态全部确定性断言。
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { createServer } from 'node:http'
 import { mkdtempSync, rmSync } from 'node:fs'
@@ -45,6 +49,35 @@ function get(path: string, deps?: Parameters<typeof dispatchRoute>[2]): Promise<
   })
 }
 
+/** /ps 走注入 ps 的服务实例：临时替换 svc 的 fetchPsSnapshot，起 server 挂
+ *  svc.handleRoute 请求 /ps。返回 { status, body }（响应带 timestamp）。 */
+async function getPs(ps: (() => Promise<{ available: boolean; models: unknown[] }>) | null): Promise<{ status: number; body: { available: boolean; models: unknown[]; timestamp: number } }> {
+  const orig = svc!.fetchPsSnapshot.bind(svc!)
+  // 注入点：service.handleRoute 里 ps: () => this.fetchPsSnapshot()。
+  // null = 恢复真实实现（不注入）；函数 = 替换成固定响应。
+  if (ps === null) {
+    // 不覆盖：走 service 真实接线（deps 缺省分支不经过这里，见 get() 助手）
+  } else {
+    svc!.fetchPsSnapshot = ps
+  }
+  try {
+    return await new Promise((resolve, reject) => {
+      const server = createServer((req, res) => svc!.handleRoute(req, res))
+      server.listen(0, async () => {
+        const port = (server.address() as { port: number }).port
+        try {
+          const res = await fetch(`http://127.0.0.1:${port}/api/ollama-monitor/ps`)
+          const body = await res.json() as { available: boolean; models: unknown[]; timestamp: number }
+          resolve({ status: res.status, body })
+        } catch (e) { reject(e) }
+        finally { server.close() }
+      })
+    })
+  } finally {
+    svc!.fetchPsSnapshot = orig
+  }
+}
+
 describe('P2-2 routes', () => {
   it('/v1/metrics 正常查询 + 非法参数 400 + 旧路径 404', async () => {
     root = new Context()
@@ -72,46 +105,43 @@ describe('P2-2 routes', () => {
     expect(legacy.status).toBe(404)
   })
 
-  it('/ps 代理 ollama /api/ps（ollama 在跑 → available:true；不在跑 → available:false 不报错）', async () => {
-    // 走真实 handleRoute（deps.ps 已接线）；上一用例的 get() 助手是裸 dispatchRoute
-    // 不注入 ps，故这里直接起 server 挂 svc.handleRoute。
-    // issue #3：CI/全新检出上本机没有 ollama，不能硬断言 available:true。
-    // 先探测 11434 是否可达，按实际可达性断言对应分支（两种都是该路由的契约）。
-    let ollamaUp = false
-    try {
-      const ctrl = new AbortController()
-      const timer = setTimeout(() => ctrl.abort(), 1500)
-      try {
-        const probe = await fetch('http://127.0.0.1:11434/api/ps', { signal: ctrl.signal })
-        ollamaUp = probe.ok
-      } finally {
-        clearTimeout(timer)
-      }
-    } catch {
-      ollamaUp = false
-    }
-    const r = await new Promise<{ status: number; body: unknown }>((resolve, reject) => {
-      const server = createServer((req, res) => svc!.handleRoute(req, res))
-      server.listen(0, async () => {
-        const port = (server.address() as { port: number }).port
-        try {
-          const res = await fetch(`http://127.0.0.1:${port}/api/ollama-monitor/ps`)
-          const body = await res.json().catch(() => null)
-          resolve({ status: res.status, body })
-        } catch (e) { reject(e) }
-        finally { server.close() }
-      })
-    })
+  it('/ps 在线有模型：注入固定 /api/ps 响应 → available:true + models 透传', async () => {
+    // 注入固定响应（issue #3：不依赖本机 ollama 是否在跑）。fetchPsSnapshot
+    // 被替换成返回固定 { available:true, models:[...] }；handleRoute 的 ps
+    // 接线（ps: () => this.fetchPsSnapshot()）走替换后的实现。
+    const r = await getPs(async () => ({
+      available: true,
+      models: [
+        { name: 'qwen4-35b-a3b:latest', size_vram: 26843545600, expires_at: '2026-12-18T04:00:00+08:00', context_length: 524288 },
+      ],
+    }))
     expect(r.status).toBe(200)
-    const body = r.body as { available: boolean; models: Array<Record<string, unknown>> }
-    expect(body.available).toBe(ollamaUp)
-    expect(Array.isArray(body.models)).toBe(true)
-    if (ollamaUp) {
-      console.log('/ps models:', JSON.stringify(body.models.map(m => ({ name: m.name, size_vram: m.size_vram, context_length: m.context_length }))))
-    }
+    expect(r.body.available).toBe(true)
+    expect(r.body.models).toHaveLength(1)
+    expect(r.body.models[0]).toMatchObject({
+      name: 'qwen4-35b-a3b:latest',
+      size_vram: 26843545600,
+      expires_at: '2026-12-18T04:00:00+08:00',
+      context_length: 524288,
+    })
+    expect(typeof r.body.timestamp).toBe('number')
   })
 
-  it('/ps deps 缺省 → available:false 不报错', async () => {
+  it('/ps 在线空模型：available:true + models 空数组不报错', async () => {
+    const r = await getPs(async () => ({ available: true, models: [] }))
+    expect(r.status).toBe(200)
+    expect(r.body.available).toBe(true)
+    expect(r.body.models).toEqual([])
+  })
+
+  it('/ps 离线：fetch 抛错 → available:false 不报错（ollama 停掉口径）', async () => {
+    const r = await getPs(async () => { throw new Error('ECONNREFUSED') })
+    expect(r.status).toBe(200)
+    expect(r.body.available).toBe(false)
+    expect(r.body.models).toEqual([])
+  })
+
+  it('/ps deps 缺省 → available:false 不报错（dispatchRoute 无 ps 注入）', async () => {
     const r = await get('/api/ollama-monitor/ps', { db: svc!.db, busy: false, retentionMs: 1, rowToTask: (x) => x })
     expect(r.status).toBe(200)
     expect((r.body as { available: boolean }).available).toBe(false)
