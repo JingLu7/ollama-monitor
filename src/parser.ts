@@ -10,6 +10,18 @@
 
 import type { TaskEvent } from './types.ts'
 
+/**
+ * 行尾 CR 剥离（issue #3）：Windows 检出下若 fixture/日志行带尾部 \r
+ * （core.autocrlf / gitattributes 未钉死时 w/crlf），JS 正则的 `$`（无 m
+ * 标志）不匹配 \r 结尾——`(.*)$`、`…$` 等锚点全部失配，SS-1/2/3/7 等用例
+ * 曾因此失败。journal 生产链路行来自 journalctl stdout（LF），不受影响；
+ * 此处在 parseLine/parseTimestamp 入口统一剥掉尾部 \r，让 parser 对
+ * LF/CRLF 两种来源都给出相同结果（parseLines 逐行委托，同样覆盖）。
+ */
+function stripTrailingCR(line: string): string {
+  return line.endsWith('\r') ? line.slice(0, -1) : line
+}
+
 /** Parse a journal line's timestamp to Unix ms. Returns null if unparseable.
  *  `now` is injectable for tests (defaults to current time; backward compatible).
  *
@@ -20,6 +32,7 @@ import type { TaskEvent } from './types.ts'
  *  （Date.parse 接受 `.986259` 微秒部分、截断到毫秒；无小数部分的旧格式行
  *  行为不变——回归对比 compare.test.ts 全等）。 */
 export function parseTimestamp(line: string, now: Date = new Date()): number | null {
+  line = stripTrailingCR(line)
   // Try ISO format: 2026-12-11T11:13:01+0800（可选小数秒 .986259）
   const isoMatch = line.match(/^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(\.\d+)?([+-]\d{2})(\d{2})/)
   if (isoMatch) {
@@ -77,6 +90,7 @@ function isInferenceEndpoint(path: string): boolean {
 
 /** Parse one journal line into a task event object, or null if not task-relevant. */
 export function parseLine(line: string, now: Date = new Date()): TaskEvent | null {
+  line = stripTrailingCR(line)
   const ts = parseTimestamp(line, now)
   const msg = extractMessage(line)
   let m: RegExpMatchArray | null
