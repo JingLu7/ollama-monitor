@@ -292,22 +292,9 @@ export class OllamaMonitor extends Service {
         // P0-4 A-4（B2 顺手修，执行书 §二 A-4）：删 DB 行的同时把被清理任务
         // 从内存 tasks Map 与 unmatched 集合移除——此前 tasks 只进不出，
         // getMostRecentActiveTask 每次 O(n) 全量扫，长期运行劣化。
-        // issue #2：删除+取 id 合并为一条 DELETE RETURNING（deleteOldTasksReturningIds，
-        // 单变量绑定、行数无上限；旧 listExpiredTaskIds→deleteOldTasks 两次全量
-        // 扫描消除，且旧形态在 4 万条积压时抛 too many SQL variables）。
-        // issue #10：返回的 task_id 是**实例 id**（tasks 表主键）——内存 tasks
-        // Map 以上游 id 为键，经 instanceUpstream 反查索引 O(1) 取上游 id 再删；
-        // 被删的是旧实例（非当前）时索引反查不到（索引只指当前实例），跳过。
-        const taskCutoff = Date.now() - this.taskRetentionMs
-        const expiredIds = deleteOldTasksReturningIds(this.db, taskCutoff)
-        for (const instanceId of expiredIds) {
-          const upstreamId = this.instanceUpstream.get(instanceId)
-          if (upstreamId !== undefined) {
-            this.tasks.delete(upstreamId)
-            this.unmatched.delete(upstreamId)
-            this.instanceUpstream.delete(instanceId)
-          }
-        }
+        // issue #2 + issue #10：删除+取 id+内存同步收口到 cleanupTasks，
+        // 便于测试直接调用验证（定时器载体下 Service.init 不跑）。
+        this.cleanupTasks()
         // 2026-12-16：GPU 采样清理（复用 cleanupTimer，不另起定时器）。
         // P1-6 归属：随 raw 层（rawRetentionMs）——GPU 采样是短期遥测明细、
         // 与原始日志同层（见执行日志 2026-12-16 决定；执行书未涵盖此项，
@@ -904,6 +891,31 @@ export class OllamaMonitor extends Service {
    */
   private indexInstance(upstreamId: number, instanceId: number): void {
     this.instanceUpstream.set(instanceId, upstreamId)
+  }
+
+  /**
+   * tasks 层保留期清理（cleanupTimer 编排的 tasks 分支，抽成方法供测试直调）：
+   * - issue #2：删除+取 id 合并为一条 DELETE RETURNING
+   *   （deleteOldTasksReturningIds，单变量绑定、行数无上限；旧
+   *   listExpiredTaskIds→deleteOldTasks 两次全量扫描消除，且旧形态在
+   *   大批积压时抛 too many SQL variables 阻断清理）。
+   * - issue #10：返回的 task_id 是**实例 id**（tasks 表主键）——内存 tasks
+   *   Map 以上游 id 为键，经 instanceUpstream 反查索引 O(1) 取上游 id 再删；
+   *   被删的是旧实例（非当前）时索引反查不到（索引只指当前实例），跳过。
+   * 返回被删实例 id 列表（测试/观测用）。
+   */
+  cleanupTasks(): number[] {
+    const taskCutoff = Date.now() - this.taskRetentionMs
+    const expiredIds = deleteOldTasksReturningIds(this.db, taskCutoff)
+    for (const instanceId of expiredIds) {
+      const upstreamId = this.instanceUpstream.get(instanceId)
+      if (upstreamId !== undefined) {
+        this.tasks.delete(upstreamId)
+        this.unmatched.delete(upstreamId)
+        this.instanceUpstream.delete(instanceId)
+      }
+    }
+    return expiredIds
   }
 
   /** Get the most recent task whose start is within a time window before `ts`.
