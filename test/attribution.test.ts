@@ -404,19 +404,26 @@ describe('HA-5 无候选：GIN 先行不建任务、不归属', () => {
 })
 
 describe('HA-6 大量历史任务：候选集规模只随近期流量', () => {
-  it('500 个历史任务后，候选集只含最近窗口内的 release', () => {
+  it('500 个历史任务逐条匹配消费：归属全落库、候选集不累积', () => {
     const s = fresh('ha6.sqlite')
     // 500 个历史任务：每个 T0+k*40s 开始、+20s release（总跨度 ~5.5h）。
+    // 逐任务交错喂 task-start→release→GIN（release 后 5s）：每条 GIN 到达时
+    // 候选集只有它自己的 release（前序已消费、后续未 release）→ 独候选
+    // 直接消费，逐条匹配（批量喂会全落时长打平→歧义不归属，测不到消费）。
     for (let i = 0; i < 500; i++) {
       const start = T0 + i * 40 * 1000
-      feed(s, taskStartLine(10000 + i, start))
-      feed(s, releaseLine(10000 + i, start + 20 * 1000))
-    }
-    // 全部匹配消费后候选集为空（每个任务恰好一条 GIN 在 release 后 5s）。
-    for (let i = 0; i < 500; i++) {
-      const start = T0 + i * 40 * 1000
+      const id = 10000 + i
+      feed(s, taskStartLine(id, start))
+      feed(s, releaseLine(id, start + 20 * 1000))
       feed(s, ginLine(start + 25 * 1000, 200, '20.00s', '192.168.10.239', 'POST', '/api/chat'))
+      // 每条 GIN 后候选集至多含当前任务的 release——规模不随历史累积。
+      expect(s.httpCandidates.size).toBeLessThanOrEqual(1)
+      const task = s.tasks.get(id)!
+      expect(task.httpStatus).toBe(200)
+      expect(task.httpSeconds).toBe(20)
+      expect(task.httpPath).toBe('/api/chat')
     }
+    // 全部匹配消费后候选集为空。
     expect(s.httpCandidates.size).toBe(0)
     // 再 release 一个近期任务：候选集只有它自己——规模随近期流量。
     const recentStart = T0 + 500 * 40 * 1000
