@@ -25,8 +25,12 @@ const isKind =
     x.kind === kind
 
 const here = dirname(fileURLToPath(import.meta.url))
+// fixture 读取：按 /\r?\n/ 切分（issue #3：Windows 检出下 gitattributes
+// 未钉死或 autocrlf 转换时 fixture 可能带 CRLF；按 LF 切分会残留尾部 \r，
+// 破坏 parser 的 `$` 锚点。parser 入口已剥尾部 \r，此处切分同样兼容两种
+// 行尾，业务断言对 LF/CRLF 检出结果一致）。
 const fixture = (name: string): string[] =>
-  readFileSync(join(here, '..', 'fixtures', name), 'utf8').trimEnd().split('\n')
+  readFileSync(join(here, '..', 'fixtures', name), 'utf8').trimEnd().split(/\r?\n/)
 
 // 固定注入时间：所有真实样本行都是 12月 14，用 2026-12-14 12:00 本地时间，
 // 避免「未来回退」分支干扰（样本行距 now 仅几小时，<1 天阈值内不回退）。
@@ -300,6 +304,46 @@ describe('边界（畸形行不抛异常 + parseLines 丢 null）', () => {
   })
   it('parseLines 全无效行 → 空数组', () => {
     expect(parseLines(['', 'x', 'y'], NOW)).toEqual([])
+  })
+})
+
+// ===== CRLF 兼容（issue #3 第 3 项）=====
+// Windows 检出若 fixture 被转成 CRLF（autocrlf/未钉 .gitattributes），按 LF
+// 切分后行尾残留 \r：JS 正则 `$`（无 m 标志）不匹配 \r 结尾，`(.*)$` 等锚点
+// 全部失配，SS-1/2/3/7 曾因此失败。修复双保险：① parser 入口剥尾部 \r；
+// ② .gitattributes 钉死 fixtures LF 入库。本组用例把同一行加 \r 后喂
+// parseLine/parseTimestamp，断言与无 \r 版本输出全等——parser 对 LF/CRLF
+// 两种来源结果一致。
+describe('CRLF 兼容（尾部 \\r 不改变解析结果）', () => {
+  it('SS 样本行带尾部 \\r → 与无 \\r 版本逐字段全等', () => {
+    for (const i of [0, 1, 2, 3, 4, 5, 6]) {
+      const line = P21[i]!
+      expect(parseLine(line + '\r', NOW_P21)).toEqual(parseLine(line, NOW_P21))
+    }
+  })
+  it('kinds.log 全行带尾部 \\r → 与无 \\r 版本逐字段全等', () => {
+    for (const line of KINDS) {
+      expect(parseLine(line + '\r', NOW)).toEqual(parseLine(line, NOW))
+    }
+  })
+  it('parseTimestamp 带尾部 \\r → 与无 \\r 版本一致（ISO + 中文月日）', () => {
+    const iso = '2026-12-11T11:13:01+0800 ollama[1]: x'
+    const cn = '12月 11 11:13:01 ollama[1]: x'
+    expect(parseTimestamp(iso + '\r', NOW)).toBe(parseTimestamp(iso, NOW))
+    expect(parseTimestamp(cn + '\r', NOW)).toBe(parseTimestamp(cn, NOW))
+    expect(parseTimestamp(iso + '\r', NOW)).toBe(Date.parse('2026-12-11T11:13:01+08:00'))
+  })
+  it('GIN 行带尾部 \\r → 字段全等（duration/path 不受 \\r 影响）', () => {
+    const gin = KINDS[19]!
+    const a = parseLine(gin, NOW)
+    const b = parseLine(gin + '\r', NOW)
+    expect(b).toEqual(a)
+    expect(b!.kind).toBe('gin')
+  })
+  it('parseLines 混合 \\r 与无 \\r 行 → 全部解析成功', () => {
+    const mixed = [KINDS[0]! + '\r', KINDS[17]!, KINDS[19]! + '\r']
+    const events = parseLines(mixed, NOW)
+    expect(events.map((e) => e.kind)).toEqual(['task-start', 'idle', 'gin'])
   })
 })
 

@@ -28,32 +28,52 @@ const SLOW_LIMIT_MAX = 1000
 const V1_METRIC_VALUES = new Set(['memory', 'cache-pool', 'cache-save', 'model-load'])
 
 /**
- * P1-4 (10-task A-4，《06》二参数校验)：by-endpoint/slow 共用的时间窗参数解析。
- * dayStart/dayEnd 传了但非整数（NaN/小数）→ 抛 Error（message 即 {error} 文案，
- * 调用方回 400）。未传则 null（该侧不过滤）。危害描述按深度研究书 §三：拦
- * NaN 无意义 500 + 防负/零/超限 limit 静默全表或空表。
+ * issue #4：严格整数字符串解析（v1 与各严格路由的参数校验统一入口）。
+ *
+ * 背景（#4 复现）：parseInt('1.5')/parseInt('2abc')/parseInt('1e3') 都返回
+ * 前缀整数，后缀静默丢失——客户端拿到错误的时间窗/分页却无法察觉。修法按
+ * issue 建议：先验证**完整十进制字符串**（^[+-]?\d+$，不接受小数/科学计数法/
+ * 尾随字符/空串/前导空格；URLSearchParams 已做 %xx 解码与 + → 空格），再转
+ * 数字，最后验证 Number.isSafeInteger（防超精度值静默漂移；超安全整数的输入
+ * 长度必 ≥17 位，而时间戳毫秒 ≤14 位，不会误伤合法时间戳）。
+ *
+ * 空串/缺省由调用方区分：本函数对空串抛 invalid（缺省分支在调用处用
+ * `?? 默认值` 或 null 判断处理，不落到这里）。
+ */
+function parseStrictInt(raw: string, field: string): number {
+  if (!/^[+-]?\d+$/.test(raw)) throw new Error(`invalid ${field}`)
+  const n = Number(raw)
+  if (!Number.isSafeInteger(n)) throw new Error(`invalid ${field}`)
+  return n
+}
+
+/**
+ * P1-4 (10-task A-4，《06》二参数校验)：by-endpoint/slow/cache 共用的时间窗参数
+ * 解析（v1 严格路由）。dayStart/dayEnd 传了但非严格整数 → 抛 Error（message
+ * 即 {error} 文案，调用方回 400）。未传则 null（该侧不过滤）。危害描述按深度
+ * 研究书 §三：拦 NaN 无意义 500 + 防负/零/超限 limit 静默全表或空表。
+ * issue #4：parseInt 换 parseStrictInt（1.5/2abc/1e3/空串/超安全整数不再被
+ * 前缀截断放行）。
  */
 function parseDayParams(searchParams: URLSearchParams): { dayStart: number | null; dayEnd: number | null } {
   const rawDayStart = searchParams.get('dayStart')
   const rawDayEnd = searchParams.get('dayEnd')
-  const dayStart = rawDayStart !== null ? parseInt(rawDayStart, 10) : null
-  const dayEnd = rawDayEnd !== null ? parseInt(rawDayEnd, 10) : null
-  if (dayStart !== null && !Number.isInteger(dayStart)) throw new Error('invalid dayStart')
-  if (dayEnd !== null && !Number.isInteger(dayEnd)) throw new Error('invalid dayEnd')
+  const dayStart = rawDayStart !== null ? parseStrictInt(rawDayStart, 'dayStart') : null
+  const dayEnd = rawDayEnd !== null ? parseStrictInt(rawDayEnd, 'dayEnd') : null
   return { dayStart, dayEnd }
 }
 
 /**
- * P1-4 (10-task A-4)：slow 榜 limit 解析。拦四类——非有限数（NaN/Infinity，
- * 绑 LIMIT ? 抛 datatype mismatch 成无意义 500）、负数（LIMIT -1 = 静默全表）、
- * 零（LIMIT 0 = 静默空表）、超上限（拖垮响应）。非法值抛 Error → 调用方回 400。
- * 不继承旧路由 parseInt 不校验的毛病（index.js:433 现状 NaN 直接进 SQL）。
+ * P1-4 (10-task A-4)：slow 榜 limit 解析。拦四类——非严格整数（#4：小数/
+ * 科学计数法/尾随字符/空串/超安全整数，原来 parseInt 前缀截断后放行）、
+ * 负数（LIMIT -1 = 静默全表）、零（LIMIT 0 = 静默空表）、超上限（拖垮响应，
+ * clamp）。非法值抛 Error → 调用方回 400。不继承旧路由 parseInt 不校验的
+ * 毛病（index.js:433 现状 NaN 直接进 SQL）。
  */
 function parseSlowLimit(searchParams: URLSearchParams): number {
   const raw = searchParams.get('limit')
   if (raw === null) return SLOW_LIMIT_DEFAULT
-  const limit = parseInt(raw, 10)
-  if (!Number.isFinite(limit) || !Number.isInteger(limit)) throw new Error('invalid limit')
+  const limit = parseStrictInt(raw, 'limit')
   if (limit < 1) throw new Error('invalid limit')
   // 超上限 clamp 到上限（与 v1 列表 limit clamp 1000 同口径，《06》通用约定）。
   return Math.min(limit, SLOW_LIMIT_MAX)
@@ -201,20 +221,21 @@ export function dispatchRoute(req: IncomingMessage, res: ServerResponse, deps: R
   // 2026-12-16：GET /gpu/history?gpu=<n>&dayStart=&dayEnd=&limit= —— 单卡历史
   // 采样序列（时间升序）。gpu 缺省 0（单卡机）；dayStart/dayEnd 可选时间窗；
   // limit 缺省 86400（一天每秒一条）。非法参数抛 Error → 400。
+  // issue #4：参数校验从 parseInt 前缀截断改 parseStrictInt 严格整数——
+  // 本路由非法参数本就 400（非宽松基线），小数/科学计数法/尾随字符/空串/
+  // 超安全整数不再被静默截断放行（如 limit=1.5 原来被当 1 放行）。
   if (rest === '/gpu/history') {
     let gpu: number, dayStart: number | null, dayEnd: number | null, limit: number
     try {
-      gpu = parseInt(url.searchParams.get('gpu') ?? '0', 10)
-      if (!Number.isInteger(gpu) || gpu < 0) throw new Error('invalid gpu')
+      gpu = parseStrictInt(url.searchParams.get('gpu') ?? '0', 'gpu')
+      if (gpu < 0) throw new Error('invalid gpu')
       const rawDayStart = url.searchParams.get('dayStart')
       const rawDayEnd = url.searchParams.get('dayEnd')
-      dayStart = rawDayStart !== null ? parseInt(rawDayStart, 10) : null
-      dayEnd = rawDayEnd !== null ? parseInt(rawDayEnd, 10) : null
-      if (dayStart !== null && !Number.isInteger(dayStart)) throw new Error('invalid dayStart')
-      if (dayEnd !== null && !Number.isInteger(dayEnd)) throw new Error('invalid dayEnd')
+      dayStart = rawDayStart !== null ? parseStrictInt(rawDayStart, 'dayStart') : null
+      dayEnd = rawDayEnd !== null ? parseStrictInt(rawDayEnd, 'dayEnd') : null
       const rawLimit = url.searchParams.get('limit')
-      limit = rawLimit !== null ? parseInt(rawLimit, 10) : 86400
-      if (!Number.isFinite(limit) || limit < 1) throw new Error('invalid limit')
+      limit = rawLimit !== null ? parseStrictInt(rawLimit, 'limit') : 86400
+      if (limit < 1) throw new Error('invalid limit')
       limit = Math.min(limit, 86400 * 7)
     } catch (e) {
       sendError(400, { error: e instanceof Error ? e.message : String(e) })
@@ -262,10 +283,8 @@ export function dispatchRoute(req: IncomingMessage, res: ServerResponse, deps: R
       metric = rawMetric
       const rawDayStart = url.searchParams.get('dayStart')
       const rawDayEnd = url.searchParams.get('dayEnd')
-      dayStart = rawDayStart !== null ? parseInt(rawDayStart, 10) : null
-      dayEnd = rawDayEnd !== null ? parseInt(rawDayEnd, 10) : null
-      if (dayStart !== null && !Number.isInteger(dayStart)) throw new Error('invalid dayStart')
-      if (dayEnd !== null && !Number.isInteger(dayEnd)) throw new Error('invalid dayEnd')
+      dayStart = rawDayStart !== null ? parseStrictInt(rawDayStart, 'dayStart') : null
+      dayEnd = rawDayEnd !== null ? parseStrictInt(rawDayEnd, 'dayEnd') : null
     } catch (e) {
       sendError(400, { error: e instanceof Error ? e.message : String(e) })
       return
@@ -377,7 +396,8 @@ export function dispatchRoute(req: IncomingMessage, res: ServerResponse, deps: R
   if (rest === '/anomalies') {
     if (!versioned) { notFound(versioned); return }
     // 参数校验（v1 严格，与 /tasks 同口径）：limit 默认 100 上限 1000、offset
-    // 默认 0、type 单值枚举、dayStart/dayEnd 整数（dayEnd 开区间）。
+    // 默认 0、type 单值枚举、dayStart/dayEnd 严格整数（issue #4：小数/科学
+    // 计数法/尾随字符/空串/超安全整数 → 400，不再前缀截断放行）。
     let limit: number, offset: number, dayStart: number | null, dayEnd: number | null, type: AnomalyType | null
     try {
       const rawLimit = url.searchParams.get('limit') ?? '100'
@@ -385,15 +405,13 @@ export function dispatchRoute(req: IncomingMessage, res: ServerResponse, deps: R
       const rawType = url.searchParams.get('type')
       const rawDayStart = url.searchParams.get('dayStart')
       const rawDayEnd = url.searchParams.get('dayEnd')
-      limit = parseInt(rawLimit, 10)
-      offset = parseInt(rawOffset, 10)
-      if (!Number.isInteger(limit) || limit < 1) throw new Error('invalid limit')
+      limit = parseStrictInt(rawLimit, 'limit')
+      if (limit < 1) throw new Error('invalid limit')
       if (limit > V1_LIMIT_MAX) limit = V1_LIMIT_MAX
-      if (!Number.isInteger(offset) || offset < 0) throw new Error('invalid offset')
-      dayStart = rawDayStart !== null ? parseInt(rawDayStart, 10) : null
-      dayEnd = rawDayEnd !== null ? parseInt(rawDayEnd, 10) : null
-      if (dayStart !== null && !Number.isInteger(dayStart)) throw new Error('invalid dayStart')
-      if (dayEnd !== null && !Number.isInteger(dayEnd)) throw new Error('invalid dayEnd')
+      offset = parseStrictInt(rawOffset, 'offset')
+      if (offset < 0) throw new Error('invalid offset')
+      dayStart = rawDayStart !== null ? parseStrictInt(rawDayStart, 'dayStart') : null
+      dayEnd = rawDayEnd !== null ? parseStrictInt(rawDayEnd, 'dayEnd') : null
       if (rawType !== null && !V1_ANOMALY_TYPES.has(rawType)) throw new Error('invalid type')
       type = rawType as AnomalyType | null
     } catch (e) {
@@ -474,10 +492,15 @@ export function dispatchRoute(req: IncomingMessage, res: ServerResponse, deps: R
 /**
  * P0-6 (05-task 执行书 A-3-1): 列表参数解析。
  * versioned=false（旧路径）：维持现状宽松行为（limit=abc → NaN 进 SQL → 500；
- * limit=-5 → 静默全表），守住验收口径 1。
- * versioned=true（v1）：严格校验——limit 非整数/NaN/负数/0 → 400；> 1000 →
- * clamp（《06》上限）；offset 非整数/NaN/负数 → 400；dayStart/dayEnd 传了但
- * 非整数 → 400；status 非 running/completed → 400（枚举随路线图扩展）。
+ * limit=-5 → 静默全表；limit=1.5 → parseInt 前缀截断成 1），守住验收口径 1
+ * 与《06》「旧路径维持宽松现状」。
+ * versioned=true（v1）：严格校验——limit 非严格整数/NaN/负数/0/空串/超安全
+ * 整数 → 400（issue #4：小数 1.5、科学计数法 1e3、尾随字符 2abc 不再被
+ * parseInt 前缀截断放行）；> 1000 → clamp（《06》上限）；offset 同 limit 口径
+ * （负数 → 400，超上限不 clamp——超大 offset 自然空集，无资源风险）；
+ * dayStart/dayEnd 传了但非严格整数 → 400（空串同样 400：URLSearchParams 的
+ * `dayStart=` 返回 ''，缺省才是 null）；status 非 running/completed → 400
+ * （枚举随路线图扩展）。
  * 返回 { error } 形式的 400 由调用方处理；本函数抛 Error（message 即 {error} 文案）。
  */
 export function parseListParams(searchParams: URLSearchParams, versioned: boolean): { limit: number; offset: number; dayStart: number | null; dayEnd: number | null; status: string | null } {
@@ -487,22 +510,23 @@ export function parseListParams(searchParams: URLSearchParams, versioned: boolea
   const rawDayEnd = searchParams.get('dayEnd')
   const rawStatus = searchParams.get('status')
 
-  let limit = parseInt(rawLimit, 10)
-  let offset = parseInt(rawOffset, 10)
-
   if (versioned) {
-    if (!Number.isInteger(limit) || limit < 1) throw new Error('invalid limit')
+    // v1 严格：完整十进制字符串校验（issue #4），缺省走上面的 ?? 默认值。
+    let limit = parseStrictInt(rawLimit, 'limit')
+    if (limit < 1) throw new Error('invalid limit')
     if (limit > V1_LIMIT_MAX) limit = V1_LIMIT_MAX
-    if (!Number.isInteger(offset) || offset < 0) throw new Error('invalid offset')
+    const offset = parseStrictInt(rawOffset, 'offset')
+    if (offset < 0) throw new Error('invalid offset')
+    const dayStart = rawDayStart !== null ? parseStrictInt(rawDayStart, 'dayStart') : null
+    const dayEnd = rawDayEnd !== null ? parseStrictInt(rawDayEnd, 'dayEnd') : null
+    if (rawStatus !== null && !V1_STATUS_VALUES.has(rawStatus)) throw new Error('invalid status')
+    return { limit, offset, dayStart, dayEnd, status: rawStatus }
   }
 
+  // 旧路径：维持宽松现状（parseInt 前缀截断、NaN 进 SQL、负 limit 全表）。
+  let limit = parseInt(rawLimit, 10)
+  const offset = parseInt(rawOffset, 10)
   const dayStart = rawDayStart !== null ? parseInt(rawDayStart, 10) : null
   const dayEnd = rawDayEnd !== null ? parseInt(rawDayEnd, 10) : null
-  if (versioned) {
-    if (dayStart !== null && !Number.isInteger(dayStart)) throw new Error('invalid dayStart')
-    if (dayEnd !== null && !Number.isInteger(dayEnd)) throw new Error('invalid dayEnd')
-    if (rawStatus !== null && !V1_STATUS_VALUES.has(rawStatus)) throw new Error('invalid status')
-  }
-
   return { limit, offset, dayStart, dayEnd, status: rawStatus }
 }
