@@ -7,10 +7,22 @@
  * journalctl）：spawn 工厂经 service.spawnJournal 注入（现状默认值不变，
  * 生产恒 null → spawn('journalctl', ...)）。
  *
- * 不做：不引入重连逻辑之外的任何新行为（02-task 已落地的重连原样搬）。
+ * issue #13（日志重连）两件事在本文件落地：
+ *  - 半行缓冲按 spawn 隔离：buffer 是 startJournal 的闭包局部变量，进程 close
+ *    即随闭包丢弃，断掉时的残缺尾行不与新进程首行拼成伪完整行——残缺片段由
+ *    新进程 --since 补读重新送达完整行（补读恢复）。
+ *  - 重连回放去重：--since 锚点 = lastSeenTs 向下取整到秒，锚点秒内已消费过的
+ *    行会被再次送达。重叠窗口 = [sinceArg 秒首, 上一进程 lastSeenTs]，窗口内按
+ *    「整行原文」（`-o short-iso-precise` 行首即微秒级精确时间戳，整行相等 ⇔
+ *    精确时间 + 原文都相等）为键，比「本 spawn 到达序号」与「累计已消费次数」：
+ *    序号 ≤ 已消费次数 → 重放丢弃；否则放行并累计。窗口外（ts 晚于 prevLastSeenTs
+ *    或无时间戳）一律放行。去重闸门在 processLine 之前（状态机、落库、SSE 副作用
+ *    都碰不到被丢弃的行）。同秒同文本的两条合法消息：首进程各放行各累计，重连
+ *    回放时按累计次数全部判重，净效果每条恰好消费一次（issue 原文要求）。
  */
 import { spawn } from 'node:child_process'
 import type { ChildProcess } from 'node:child_process'
+import { parseTimestamp } from '../parser.ts'
 
 // ===== P0-1 journalctl 断连自动重连（02-task 执行书 §2.2 定稿）=====
 // 重连监听挂 close 事件而非 exit：Node v26 下 spawn 失败（ENOENT/EACCES）
@@ -24,6 +36,10 @@ const RECONNECT_STABLE_MS = 1000     // 新进程稳定运行 >1s → 重连成�
 const SINCE_CAP_MS = 3_600_000       // --since 锚点最多回看 1h：停机超 1h 重启不补停机期
                                      // 日志——"监控从启动时刻开始"的定义使然，非 bug。
                                      // 超 1h 的部分永久丢失（不是延迟补回）。
+// issue #13：回放去重账本（replayConsumed）的摊销裁剪阈值。键数超此值时按当前
+// 锚点秒清一次早于锚点的键（这些键永远不会再被重放）。512 是宽裕值：1h 断档内
+// 重叠窗口的行数远到不了这个量级，正常跟随更到不了。
+const REPLAY_LEDGER_TRIM_THRESHOLD = 512
 
 /** journal 状态快照（挂 /tasks 与 /stats 响应；client 警示条）。 */
 export interface JournalState {
@@ -61,8 +77,6 @@ export type SpawnFn = (args: string[], options: { stdio: [string, string, string
  * service 的 processLine/快照/清理经此对象收口。
  */
 export class JournalFollower {
-  /** Partial line buffer. */
-  private buffer = ''
   /**
    * P0-1（02-task 执行书 §2.2 步骤 1）：journal 跟随生命周期状态快照。
    * 字段语义见 JournalState 接口注释（index.js:95-107 原样）。
@@ -89,6 +103,14 @@ export class JournalFollower {
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null
   /** P0-1：稳定运行判定定时器句柄（同 reconnectTimer，stopJournal 收口）。 */
   private stableTimer: ReturnType<typeof setTimeout> | null = null
+  /**
+   * issue #13：重连回放去重的「已消费次数」账本（跨 spawn 存活）。
+   * key = journal 原文整行（`-o short-iso-precise` 行首即微秒级精确时间戳，
+   * 整行相等 ⇔ 精确时间 + 原文都相等）；value = { ts, count }：ts 供下次
+   * spawn 按 --since 锚点裁剪过期键，count = 该键累计被合法消费的次数。
+   * 判定见 startJournal 内 data 闸门的注释。
+   */
+  private readonly replayConsumed = new Map<string, { ts: number; count: number }>()
 
   /** 依赖注入：service 侧提供（processLine 消费、disposed 守卫、localIps）。 */
   private readonly deps: {
@@ -125,19 +147,74 @@ export class JournalFollower {
     // 小数秒解析（src/parser.ts）。systemd 249 实测支持（本机验证）。
     const args = ['-u', 'ollama', '--since', sinceArg, '-f', '-o', 'short-iso-precise', '--no-pager']
     const spawnFn = this.spawnJournal ?? ((a, o) => spawn('journalctl', a, o as Parameters<typeof spawn>[2]))
+
+    // ===== issue #13-a：半行缓冲按 spawn 隔离 =====
+    // buffer 是 startJournal 的**闭包局部变量**（不再是实例字段）：进程 close
+    // 后闭包作废，断掉时的残缺尾行不会被新进程首行拼成伪完整行。残缺片段无需
+    // 补救——新进程 --since 从锚点回读，journal 会重新送达完整行（补读恢复）。
+    let buffer = ''
+
+    // ===== issue #13-b：重连回放去重 =====
+    // --since 锚点 = lastSeenTs 向下取整到秒 → 锚点秒内已消费过的行会被新进程
+    // 再次送达（重放）。重叠窗口 = [sinceArg 秒首, 上一进程 lastSeenTs]：窗口内
+    // 是上一进程已读过、可能被重放的行；窗口外（ts 晚于 prevLastSeenTs，或无时间
+    // 戳）是断档期新产生或首见行，一律放行。窗口内按「整行原文」为键（`-o
+    // short-iso-precise` 行首即微秒级精确时间戳，整行相等 ⇔ 精确时间 + 原文都相等）
+    // 比「本 spawn 到达序号」与「累计已消费次数」：序号 ≤ 已消费次数 → 是重放，丢弃；
+    // 否则放行并累计。同秒同文本的两条合法消息：首进程各放行各累计，重连回放时全部
+    // 判重丢弃，净效果每条恰消费一次。闸门在 deps.processLine 之前，状态机/落库/SSE
+    // 副作用都碰不到被丢的行。
+    const sinceMs = parseInt(sinceArg.slice(1), 10) * 1000
+    const prevLastSeenTs = this.state.lastSeenTs
+    /** 本 spawn 内「整行原文 → 到达序号」。每次 spawn 新建（到达序号只在单进程
+     *  流内有意义）；判重只与跨 spawn 的累计已消费次数比。 */
+    const arrivals = new Map<string, number>()
+    // 按本次锚点裁剪账本：早于 sinceMs 的键新进程根本不会重放（--since 语义），
+    // 留着只会长泄漏。防风暴/长断档下账本有界。
+    for (const [key, v] of this.replayConsumed) {
+      if (v.ts < sinceMs) this.replayConsumed.delete(key)
+    }
+
     this.journalSpawnedAt = Date.now()
     this.proc = spawnFn(args, { stdio: ['ignore', 'pipe', 'ignore'] })
     this.proc.stdout!.setEncoding('utf8')
     this.proc.stdout!.on('data', (chunk: string) => {
-      this.buffer += chunk
-      const lines = this.buffer.split('\n')
-      this.buffer = lines.pop() ?? ''
+      buffer += chunk
+      const lines = buffer.split('\n')
+      // 残缺尾行留在 buffer：跨行消息（采样参数行等）拆成多个 chunk 时必须等
+      // 下一 chunk 拼完整才处理；进程 close 时 buffer 随闭包丢弃（issue #13-a）。
+      buffer = lines.pop() ?? ''
       for (const line of lines) {
-        if (line.trim() !== '') this.deps.processLine(line)
+        if (line.trim() === '') continue
+        // issue #13-b 去重闸门：先于 processLine（状态机/落库/SSE 之前）。
+        const ts = parseTimestamp(line)
+        // 窗口外（无时间戳，或 ts 晚于上一进程读到的位置）→ 放行；
+        // 窗口内 → 按到达序号 vs 累计已消费次数判重。
+        if (ts === null || (prevLastSeenTs !== null && ts > prevLastSeenTs)) {
+          if (ts !== null) this.replayConsumed.set(line, { ts, count: (this.replayConsumed.get(line)?.count ?? 0) + 1 })
+          this.deps.processLine(line)
+          continue
+        }
+        const seen = (arrivals.get(line) ?? 0) + 1
+        arrivals.set(line, seen)
+        const consumed = this.replayConsumed.get(line)?.count ?? 0
+        if (seen <= consumed) continue // 重放：--since 重新送达的已消费行，丢弃。
+        this.replayConsumed.set(line, { ts, count: consumed + 1 })
+        this.deps.processLine(line)
       }
       // P0-1 步骤 4：重连成功判定之二——收到首行即结算（比 1s 稳定定时器更快）。
       // 未处于断档中时 markJournalRecovered 幂等跳过。
       if (lines.length > 0) this.markJournalRecovered()
+      // issue #13：账本摊销裁剪（与 B2「内存 Map 只进不出无界增长」同类防护）。
+      // 早于当前锚点秒的键永远不会再被重放（--since 锚点随 lastSeenTs 只进不退），
+      // 长会话单次 spawn 内账本随消费行数无界增长——超过阈值时按当前锚点秒清一次。
+      // 裁剪方向安全：未来 spawn 的锚点 ≥ 当前锚点，保留集恒 ⊇ 未来重放可能命中集。
+      if (this.replayConsumed.size > REPLAY_LEDGER_TRIM_THRESHOLD) {
+        const floorMs = Math.floor((this.state.lastSeenTs ?? sinceMs) / 1000) * 1000
+        for (const [key, v] of this.replayConsumed) {
+          if (v.ts < floorMs) this.replayConsumed.delete(key)
+        }
+      }
     })
     this.proc.on('error', (error: Error) => {
       // P0-1：error 只打日志，不挂任何重连逻辑——重连统一走 close（步骤 3）。
