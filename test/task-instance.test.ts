@@ -405,6 +405,15 @@ describe('TI-8 详情路由兼容上游 id 与实例 id', () => {
       expect(instBody.task.taskId).toBe(400) // API 输出仍是上游 id
       expect(instBody.task.status).toBe('completed')
       expect(Array.isArray(instBody.raw)).toBe(true)
+      // ④ /v1/anomalies 输出 taskId 归一为上游 id（issue #10 审查修复：存储
+      // 层 anomalies.task_id 是实例 id，路由层 join tasks 归一——与 SSE/Task
+      // 对象同口径，《06》taskId 语义加注「实例 id 不进 API 输出」）。
+      const anomRes = await fetch(`http://127.0.0.1:${port}/api/ollama-monitor/v1/anomalies`)
+      expect(anomRes.status).toBe(200)
+      const anomBody = await anomRes.json() as { anomalies: { taskId: number; type: string; unattributed: boolean }[] }
+      const trunc = anomBody.anomalies.filter(a => a.type === 'truncated')
+      expect(trunc.length).toBeGreaterThanOrEqual(1)
+      for (const a of trunc) expect(a.taskId).toBe(400) // 上游 id，不是实例 id
     } finally {
       server.close()
     }

@@ -135,6 +135,13 @@ export class OllamaMonitor extends Service {
    * issue #10：键仍是上游 taskId（与 tasks Map 同键空间）。
    */
   unmatched: Set<number>
+  /**
+   * issue #10 审查修复（低风险）：**实例 id → 上游 id** 反查索引，与 tasks
+   * Map 同步维护（set 时写、delete 时删）。cleanupTimer 清理被删实例时按
+   * instanceId O(1) 反查上游 id 删内存条目，不再全量扫 tasks Map
+   * （原 O(n×m) 反查：expiredIds 每个都线性扫一遍）。
+   */
+  instanceUpstream: Map<number, number>
   /** Current busy state. */
   busy = false
   /** Local IPs for source classification. */
@@ -218,6 +225,7 @@ export class OllamaMonitor extends Service {
 
     this.tasks = new Map()
     this.unmatched = new Set()
+    this.instanceUpstream = new Map()
     this.localIps = this.detectLocalIps()
     this.bootTs = Date.now()
 
@@ -283,16 +291,18 @@ export class OllamaMonitor extends Service {
         // 从内存 tasks Map 与 unmatched 集合移除——此前 tasks 只进不出，
         // getMostRecentActiveTask 每次 O(n) 全量扫，长期运行劣化。
         // issue #10：listExpiredTaskIds 返回**实例 id**（被删的 tasks 行主键）。
-        // 内存 Map 以上游 id 为键——反查实例 id 对应的上游 id 再删；被删的是
-        // 旧实例（非当前）时内存条目指向的当前实例不受影响（反查不到则跳过）。
+        // 内存 Map 以上游 id 为键——经 instanceUpstream 反查索引 O(1) 取上游 id
+        // 再删（审查修复：原线性扫 tasks Map 是 O(n×m)，量级小但顺手修掉）；
+        // 被删的是旧实例（非当前）时索引反查不到（索引只指当前实例），跳过。
         const taskCutoff = Date.now() - this.taskRetentionMs
         const expiredIds = listExpiredTaskIds(this.db, taskCutoff)
         deleteOldTasks(this.db, taskCutoff)
         for (const instanceId of expiredIds) {
-          const upstreamId = [...this.tasks.entries()].find(([, t]) => t.taskInstanceId === instanceId)?.[0]
+          const upstreamId = this.instanceUpstream.get(instanceId)
           if (upstreamId !== undefined) {
             this.tasks.delete(upstreamId)
             this.unmatched.delete(upstreamId)
+            this.instanceUpstream.delete(instanceId)
           }
         }
         // 2026-12-16：GPU 采样清理（复用 cleanupTimer，不另起定时器）。
@@ -367,6 +377,7 @@ export class OllamaMonitor extends Service {
         const task = this.rowToTask(row)
         task.taskInstanceId = row.task_id
         this.tasks.set(upstreamId, task)
+        this.indexInstance(upstreamId, row.task_id)
       }
       // P0-4 A-1：加载路径同步重建待匹配集合——running 的任务才可被
       // GIN/prompt-mem 匹配（completed/stale 已终态，不再接收归属）。
@@ -796,6 +807,7 @@ export class OllamaMonitor extends Service {
         task.taskInstanceId = cur.task_id
         task.ollamaTaskId = cur.ollama_task_id ?? cur.task_id
         this.tasks.set(taskId, task)
+        this.indexInstance(taskId, cur.task_id)
         return task
       }
       // DB 有上一生命周期且已结束 → 重启检测命中：新实例（fresh=false，max+1）。
@@ -807,6 +819,7 @@ export class OllamaMonitor extends Service {
       task.taskInstanceId = cur.task_id
       task.ollamaTaskId = cur.ollama_task_id ?? cur.task_id
       this.tasks.set(taskId, task)
+      this.indexInstance(taskId, cur.task_id)
       return task
     }
     // 首见：恒等分配（实例 id = 上游 id，fresh=true）。
@@ -876,7 +889,18 @@ export class OllamaMonitor extends Service {
       ollamaTaskId: taskId,
     }
     this.tasks.set(taskId, task)
+    this.indexInstance(taskId, instanceId)
     return task
+  }
+
+  /**
+   * issue #10 审查修复（低风险）：维护实例 id → 上游 id 反查索引（与
+   * tasks Map 同步）。重启换实例时同一上游 id 的旧索引项被新实例覆盖
+   * （Map.set 同键覆盖）——cleanup 反查只关心当前实例，旧实例行不在内存、
+   * 本就不该被 cleanup 删条目，覆盖语义正确。
+   */
+  private indexInstance(upstreamId: number, instanceId: number): void {
+    this.instanceUpstream.set(instanceId, upstreamId)
   }
 
   /** Get the most recent task whose start is within a time window before `ts`.

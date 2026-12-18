@@ -640,15 +640,6 @@ export function getTask(db: DatabaseSync, taskId: number): TaskRow | null {
 }
 
 /**
- * issue #10（任务身份）：按上游 taskId 取该上游 id 的**全部实例行**（按
- * task_id 升序 = 生命周期先后）。重启检测/按上游 id 查历史用；走
- * idx_tasks_ollama_task_id 索引。旧库迁移后 ollama_task_id 已回填，无 NULL。
- */
-export function getTaskInstancesByOllamaId(db: DatabaseSync, ollamaTaskId: number): TaskRow[] {
-  return db.prepare('SELECT * FROM tasks WHERE ollama_task_id = ? ORDER BY task_id ASC').all(ollamaTaskId) as TaskRow[]
-}
-
-/**
  * issue #10：取上游 taskId 的**当前实例**（task_id 最大 = 最近一个生命周期）。
  * 无行返回 null。加载/重启检测用。
  */
@@ -705,6 +696,46 @@ export function queryAnomalies(
   sql += ' ORDER BY ts DESC LIMIT ? OFFSET ?'
   params.push(limit, offset)
   return db.prepare(sql).all(...params) as AnomalyRow[]
+}
+
+/**
+ * issue #10（审查修复）：anomalies 行 join tasks 取**上游 taskId**。
+ *
+ * 为什么单独一个函数而不是改 queryAnomalies：queryAnomalies 是 store 层
+ * 原样行查询（anomalies.test 阶段 1/2 的 DB 层验收依赖 task_id=实例 id
+ * 语义）；join 归一是**路由层 API 输出**的职责（《06》四.3 taskId 口径 =
+ * 上游 id，与 SSE/Task 对象一致），放这里避免把 store 层语义搅混。
+ *
+ * join 语义：
+ * - `LEFT JOIN tasks`：任务行被保留期清理删掉后 anomalies 行仍存活（《06》
+ *   四.1 不加外键），此时 upstreamTaskId=null——调用方（routes）回退输出
+ *   实例 id（任务已删，实例 id 不会被新任务复用：新实例 id 只增不减）。
+ * - 上游 id 取 `ollama_task_id ?? task_id`：与 rowToTask/loadRecentTasks 同
+ *   口径（ollama_task_id 列自 v6 起非空，?? 是防手工插行的兜底）。
+ * - 唯一索引 (task_id, type, ts) 保证 join 不会放大行数（tasks.task_id 是主键）。
+ * 过滤条件与 queryAnomalies/countAnomalies 完全同构（total 同源承诺不破）。
+ */
+export function queryAnomaliesWithUpstream(
+  db: DatabaseSync,
+  { limit = 100, offset = 0, type = null, dayStart = null, dayEnd = null }: {
+    limit?: number
+    offset?: number
+    type?: AnomalyType | null
+    dayStart?: number | null
+    dayEnd?: number | null
+  } = {},
+): (AnomalyRow & { upstream_task_id: number | null })[] {
+  let sql = `
+    SELECT a.*, t.ollama_task_id AS upstream_task_id
+    FROM anomalies a LEFT JOIN tasks t ON t.task_id = a.task_id
+    WHERE 1=1`
+  const params: SQLInputValue[] = []
+  if (type !== null) { sql += ' AND a.type = ?'; params.push(type) }
+  if (dayStart !== null) { sql += ' AND a.ts >= ?'; params.push(dayStart) }
+  if (dayEnd !== null) { sql += ' AND a.ts < ?'; params.push(dayEnd) }
+  sql += ' ORDER BY a.ts DESC LIMIT ? OFFSET ?'
+  params.push(limit, offset)
+  return db.prepare(sql).all(...params) as (AnomalyRow & { upstream_task_id: number | null })[]
 }
 
 /**
