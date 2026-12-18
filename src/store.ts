@@ -594,6 +594,17 @@ export function insertRawLine(db: DatabaseSync, taskId: number, ts: number | nul
 /**
  * Query tasks with optional filters.
  *
+ * 排序（issue #7）：`ORDER BY start_ts DESC, task_id DESC`——task_id 是主键
+ * （每行唯一），作平手裁决键让相同 start_ts 的行有确定次序：相同 start_ts
+ * 的行次序确定，翻页不重不漏（平手行按 task_id 降序与整体 start_ts 降序
+ * 同向）。idx_tasks_start_ts 单列索引对平手裁决的少量行排序开销可忽略，
+ * 不加新索引。
+ * 口径说明：此排序只保证「同一数据集内次序确定」，不保证轮询刷新期间
+ * 列表窗口不漂移——upsertTask 的 ON CONFLICT 会覆盖 start_ts（task-start
+ * 分支把已存在任务的 startTs 刷成 event.ts），已读行可能被上移的行挤出
+ * 窗口造成短暂重叠/顺序变化，下个轮询周期收敛，client 端 mergeTasks
+ * 去重兜住重复（不是数据丢失）。
+ *
  * 时间窗列（issue #5）：timeBy='start'（默认，原语义）dayStart/dayEnd 过滤
  * start_ts；timeBy='end' 过滤 end_ts（完成时间筛选——统计 days 按 end_ts
  * 归天，跨午夜任务从统计下钻用 'end' 才能与统计计数对齐；运行中任务
@@ -624,7 +635,7 @@ export function queryTasks(
   if (dayStart !== null) { sql += ` AND ${tsCol} >= ?`; params.push(dayStart) }
   if (dayEnd !== null) { sql += ` AND ${tsCol} < ?`; params.push(dayEnd) }
   if (status !== null) { sql += ' AND status = ?'; params.push(status) }
-  sql += ' ORDER BY start_ts DESC LIMIT ? OFFSET ?'
+  sql += ' ORDER BY start_ts DESC, task_id DESC LIMIT ? OFFSET ?'
   params.push(limit, offset)
   return db.prepare(sql).all(...params) as TaskRow[]
 }
