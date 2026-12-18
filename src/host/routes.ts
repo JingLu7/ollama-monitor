@@ -7,7 +7,7 @@
  */
 import type { DatabaseSync } from 'node:sqlite'
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import { countTasks, getRawLines, getTask, queryTasks, queryAnomalies, countAnomalies, ANOMALY_TASK_ID_UNATTRIBUTED, queryGpuSamples, queryMetrics, queryCachePoolPeaks, queryCacheSaveStats } from '../store.ts'
+import { countTasks, getRawLines, getTask, queryTasks, queryAnomaliesWithUpstream, countAnomalies, ANOMALY_TASK_ID_UNATTRIBUTED, queryGpuSamples, queryMetrics, queryCachePoolPeaks, queryCacheSaveStats, getCurrentTaskInstance } from '../store.ts'
 import { computeStats, queryByEndpoint, querySlowTasks } from '../stats.ts'
 import type { TaskRow, AnomalyType } from '../types.ts'
 import { handleEventsRoute, type EventBus } from './events.ts'
@@ -174,18 +174,18 @@ export function dispatchRoute(req: IncomingMessage, res: ServerResponse, deps: R
   if (rest === '/tasks') {
     // ---- 列表 ----
     // A-3-1: v1 参数校验（旧路径维持宽松现状）。
-    let limit: number, offset: number, dayStart: number | null, dayEnd: number | null, status: string | null
+    let limit: number, offset: number, dayStart: number | null, dayEnd: number | null, status: string | null, timeBy: 'start' | 'end'
     try {
-      ;({ limit, offset, dayStart, dayEnd, status } = parseListParams(url.searchParams, versioned))
+      ;({ limit, offset, dayStart, dayEnd, status, timeBy } = parseListParams(url.searchParams, versioned))
     } catch (e) {
       sendError(400, { error: e instanceof Error ? e.message : String(e) })
       return
     }
     try {
-      const rows = queryTasks(db, { limit, offset, dayStart, dayEnd, status })
+      const rows = queryTasks(db, { limit, offset, dayStart, dayEnd, status, timeBy })
       const body: Record<string, unknown> = { tasks: rows.map(r => rowToTask(r)), busy, timestamp: Date.now() }
       // A-4: total 只出现在 v1（两段式：COUNT 与分页同 WHERE）。
-      if (versioned) body.total = countTasks(db, { dayStart, dayEnd, status })
+      if (versioned) body.total = countTasks(db, { dayStart, dayEnd, status, timeBy })
       // P0-1 步骤 5：journal 字段挂 /tasks 响应（v1 与旧路径都挂——《06》
       // 「只增字段不算破坏」；P0-6 落地时字段随 v1 走，不挖坑）。
       send(withJournal(body))
@@ -419,14 +419,22 @@ export function dispatchRoute(req: IncomingMessage, res: ServerResponse, deps: R
       return
     }
     try {
-      const rows = queryAnomalies(db, { limit, offset, type, dayStart, dayEnd })
+      // issue #10 审查修复：anomalies.task_id 存**内部实例 id**（service.ts
+      // recordAnomalies 经 instanceIdOf 落库），但 API 输出的 taskId 必须归一
+      // 为**上游 id**——与 SSE anomaly 事件、Task 对象口径一致（《06》taskId
+      // 语义加注：实例 id 不进 API 输出），否则同一异常在列表与 SSE 两处 id
+      // 不一致、anomaly 点击链路依赖详情路由的实例 id 兜底才碰巧能打开。
+      // join 取 ollama_task_id；任务行已被保留期清理删掉时（LEFT JOIN 落
+      // null）回退实例 id——历史实例 id 单调递增、不会被新任务复用（新实例
+      // 只取 max+1），回退值不会指错任务。
+      const rows = queryAnomaliesWithUpstream(db, { limit, offset, type, dayStart, dayEnd })
       // total = 带同样过滤条件的 count（《06》四.3 计数复用列表 total，与列表
       // 同源；近似值语义同通用约定）。不另建聚合表或缓存。
       const total = countAnomalies(db, { type, dayStart, dayEnd })
       send({
         anomalies: rows.map(r => ({
           id: r.id,
-          taskId: r.task_id,
+          taskId: r.upstream_task_id ?? r.task_id,
           type: r.type,
           ts: r.ts,
           detail: r.detail,
@@ -470,9 +478,15 @@ export function dispatchRoute(req: IncomingMessage, res: ServerResponse, deps: R
     taskId = parseInt(idStr, 10)
     if (isNaN(taskId)) { notFound(versioned); return }
     try {
-      const row = getTask(db, taskId)
+      // issue #10（任务身份）：URL 里的 taskId 优先按**上游 id**解释（列表/
+      // anomaly 点击链路都是上游 id）——先取该上游 id 的当前实例（task_id
+      // 最大）；查不到再按**实例 id**直查（anomalies 表存实例 id，旧实例可能
+      // 已不是当前实例、或上游 id 已被新实例占用导致歧义时兜底）。两者都
+      // 查不到 → 404（与旧行为一致）。
+      let row = getCurrentTaskInstance(db, taskId)
+      if (row === null) row = getTask(db, taskId)
       if (row === null) { notFound(versioned); return }
-      const raw = getRawLines(db, taskId)
+      const raw = getRawLines(db, row.task_id)
       send({ task: rowToTask(row), raw: raw.map(r => ({ ts: r.ts, line: r.line })) })
     } catch (error) {
       sendError(500, { error: error instanceof Error ? error.message : String(error) })
@@ -494,15 +508,32 @@ export function dispatchRoute(req: IncomingMessage, res: ServerResponse, deps: R
  * （负数 → 400，超上限不 clamp——超大 offset 自然空集，无资源风险）；
  * dayStart/dayEnd 传了但非严格整数 → 400（空串同样 400：URLSearchParams 的
  * `dayStart=` 返回 ''，缺省才是 null）；status 非 running/completed → 400
- * （枚举随路线图扩展）。
+ * （枚举随路线图扩展）；timeBy 非 start/end → 400（issue #5，v1 严格）。
  * 返回 { error } 形式的 400 由调用方处理；本函数抛 Error（message 即 {error} 文案）。
  */
-export function parseListParams(searchParams: URLSearchParams, versioned: boolean): { limit: number; offset: number; dayStart: number | null; dayEnd: number | null; status: string | null } {
+export function parseListParams(searchParams: URLSearchParams, versioned: boolean): { limit: number; offset: number; dayStart: number | null; dayEnd: number | null; status: string | null; timeBy: 'start' | 'end' } {
   const rawLimit = searchParams.get('limit') ?? '100'
   const rawOffset = searchParams.get('offset') ?? '0'
   const rawDayStart = searchParams.get('dayStart')
   const rawDayEnd = searchParams.get('dayEnd')
   const rawStatus = searchParams.get('status')
+  const rawTimeBy = searchParams.get('timeBy')
+
+  // issue #5：时间窗列切换（start=按开始时间【默认，原语义】/ end=按完成
+  // 时间）。统计 days 按 end_ts 归天，跨午夜任务从统计下钻用 end 才能与
+  // 统计计数对齐。注意 end 不排除 stale（stale 有 end_ts）：要与统计
+  // computeStats（status='completed'）计数对齐须另带 status=completed，
+  // 面板下钻即如此（src/client/date-filter.ts buildDrillQueryParams）。
+  // v1 严格：非 start/end → 400；旧路径宽松：缺省/非法值都
+  // 归默认 start（与旧路径「未知参数忽略」现状一致，不破坏既有消费方）。
+  let timeBy: 'start' | 'end' = 'start'
+  if (rawTimeBy !== null) {
+    if (rawTimeBy !== 'start' && rawTimeBy !== 'end') {
+      if (versioned) throw new Error('invalid timeBy')
+    } else {
+      timeBy = rawTimeBy
+    }
+  }
 
   if (versioned) {
     // v1 严格：完整十进制字符串校验（issue #4），缺省走上面的 ?? 默认值。
@@ -514,7 +545,7 @@ export function parseListParams(searchParams: URLSearchParams, versioned: boolea
     const dayStart = rawDayStart !== null ? parseStrictInt(rawDayStart, 'dayStart') : null
     const dayEnd = rawDayEnd !== null ? parseStrictInt(rawDayEnd, 'dayEnd') : null
     if (rawStatus !== null && !V1_STATUS_VALUES.has(rawStatus)) throw new Error('invalid status')
-    return { limit, offset, dayStart, dayEnd, status: rawStatus }
+    return { limit, offset, dayStart, dayEnd, status: rawStatus, timeBy }
   }
 
   // 旧路径：维持宽松现状（parseInt 前缀截断、NaN 进 SQL、负 limit 全表）。
@@ -522,5 +553,5 @@ export function parseListParams(searchParams: URLSearchParams, versioned: boolea
   const offset = parseInt(rawOffset, 10)
   const dayStart = rawDayStart !== null ? parseInt(rawDayStart, 10) : null
   const dayEnd = rawDayEnd !== null ? parseInt(rawDayEnd, 10) : null
-  return { limit, offset, dayStart, dayEnd, status: rawStatus }
+  return { limit, offset, dayStart, dayEnd, status: rawStatus, timeBy }
 }

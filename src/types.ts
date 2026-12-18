@@ -262,6 +262,24 @@ export type MemoryTask = TaskRecord & {
   samplerChain: string | null
   cachedTokens: number | null
   createdTs: number
+  /**
+   * issue #10（任务身份）：**内部任务实例 id**（tasks.task_id 列的真实含义，
+   * 与 row.task_id 同源）。上游数字 taskId 会被 ollama 在 llama-server 重载后
+   * 复用（《06》taskId 注记：实测 110 个复用 id、id=0 出现 18 次），tasks 表
+   * 按实例 id 存行，同一上游 id 的多个生命周期各占一行、互不覆盖。
+   * 分配规则：上游 id 首次出现 → 实例 id = 上游 id（恒等，兼容既有行为）；
+   * 重启检测命中（DB 已有该上游 id 实例且已结束/超龄）→ max(task_id)+1。
+   * 内存 Map 仍以**上游 id**为键（API/SSE/前端兼容）；taskInstanceId 承载
+   * 实例身份（raw/anomaly/详情按实例关联）。缺省时持久化回退到 taskId。
+   */
+  taskInstanceId?: number
+  /**
+   * issue #10：**上游数字 taskId**（ollama 侧任务 id，journal 行里的 `task N`）。
+   * 内存 tasks Map 以此为键；API/SSE/前端输出的 `taskId` 也取此值
+   * （rowToTask 从 row.ollama_task_id 填充，缺省回退 task_id——兼容手工插行/
+   * 旧路径）。持久化时 upsertTask 写入 tasks.ollama_task_id 列。
+   */
+  ollamaTaskId: number
   /** API 输出字段（createdAt 映射，05-task A-6）；内存对象携带，persistTask 不写库。 */
   createdAt?: number
   /**
@@ -292,6 +310,14 @@ export type ApiTask = TaskRecord & { createdAt: number; livePromptProgress: numb
  */
 export type TaskRow = {
   task_id: number
+  /**
+   * issue #10：上游数字 taskId（ollama 侧任务 id）。task_id 是内部实例 id，
+   * 本列是上游 id（同一上游 id 多实例共享）。旧行迁移后回填 = task_id。
+   * 可空类型（手工插行/极老库可能未回填）——消费侧 ?? task_id 兜底。
+   */
+  ollama_task_id: number | null
+  /** issue #10：来源会话标记（监控进程 bootTs）。可空（旧行回填 created_ts）。 */
+  source_session: number | null
   start_ts: number
   end_ts: number | null
   status: string

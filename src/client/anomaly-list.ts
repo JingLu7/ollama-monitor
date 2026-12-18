@@ -14,7 +14,7 @@
  *   换算同 panel 任务列表口径）。
  */
 import * as React from 'react'
-import { fmtTime, fmtDate, dayStart } from './format.ts'
+import { fmtTime, fmtDate, buildDayFilterWindow } from './format.ts'
 import { S, type AnomalyClient } from './styles.ts'
 
 const h = React.createElement
@@ -67,23 +67,19 @@ export function AnomalyList({ filter, customRange, onOpenTask }: {
   const [total, setTotal] = React.useState(0)
   const listRef = React.useRef<HTMLDivElement | null>(null)
 
-  // 轮询拉取：dayStart/dayEnd 换算与 panel 任务列表同口径（复用 filter 状态）。
+  // 轮询拉取：dayStart/dayEnd 换算与 panel 任务列表同口径（复用 filter 状态；
+  // issue #5 起两处共用 buildDayFilterWindow，时间边界一致——含仅填一端、
+  // 反向区间拒绝、DST 安全的次日零点）。
   React.useEffect(() => {
     let alive = true
     const tick = () => {
       const params = new URLSearchParams()
       params.set('limit', String(LIMIT))
       const now = Date.now()
-      if (filter === 'today') {
-        const todayStart = dayStart(now)
-        params.set('dayStart', String(todayStart))
-        params.set('dayEnd', String(todayStart + 24 * 3600 * 1000))
-      } else if (filter === 'week') {
-        params.set('dayStart', String(now - 7 * 24 * 3600 * 1000))
-      } else if (filter === 'custom' && customRange.start) {
-        params.set('dayStart', String(new Date(customRange.start).getTime()))
-        if (customRange.end) params.set('dayEnd', String(new Date(customRange.end).getTime() + 24 * 3600 * 1000))
-      }
+      const win = buildDayFilterWindow(filter, customRange, now)
+      if (win.invalid === true) return // 反向区间：不查询（筛选栏红字提示在 panel 侧）
+      if (win.dayStart !== undefined) params.set('dayStart', String(win.dayStart))
+      if (win.dayEnd !== undefined) params.set('dayEnd', String(win.dayEnd))
       fetch(`${API_ANOMALIES}?${params}`, { cache: 'no-store' })
         .then(r => r.ok ? r.json() : null)
         .then((d: { anomalies?: AnomalyClient[]; total?: number } | null) => {

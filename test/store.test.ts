@@ -8,7 +8,7 @@ import { mkdtempSync, rmSync, mkdirSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { openDatabase, upsertTask, queryTasks, countTasks, getTask, getRawLines, deleteOldTasks, deleteOldRaw, listExpiredTaskIds, insertRawLine, migrateFromBak, insertMetric, queryMetrics } from '../src/store.ts'
+import { openDatabase, upsertTask, queryTasks, countTasks, getTask, getRawLines, deleteOldTasks, deleteOldTasksReturningIds, deleteOldRaw, listExpiredTaskIds, insertRawLine, migrateFromBak, insertMetric, queryMetrics } from '../src/store.ts'
 
 let dir = ''
 let homeBackup: string | undefined
@@ -36,10 +36,11 @@ function seedCompleted(db: DatabaseSync, taskId: number, startTs: number, endTs:
 }
 
 describe('DB-1 openDatabase 新建', () => {
-  it('schema_version=5、四表齐全（meta/tasks/task_raw/metrics）', () => {
+  it('schema_version=6、四表齐全（meta/tasks/task_raw/metrics）', () => {
     const db = freshDb('db1.sqlite')
     const v = db.prepare("SELECT value FROM meta WHERE key='schema_version'").get() as { value: string } | undefined
-    expect(v?.value).toBe('5')
+    // issue #10：SCHEMA_VERSION 5→6（tasks 加 ollama_task_id/source_session 两列）。
+    expect(v?.value).toBe('6')
     const tables = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('meta','tasks','task_raw','metrics') ORDER BY name").all() as { name: string }[]
     expect(tables.map(t => t.name)).toEqual(['meta', 'metrics', 'task_raw', 'tasks'])
     db.close()
@@ -215,8 +216,8 @@ describe('DB-7 schema 迁移（v2 旧库自动加列）', () => {
     expect(row!.status).toBe('running')
     expect(row!.last_event_ts).toBeNull() // 旧行无值，加载路径 rowToTask 用 start_ts 兜底
     const v = db.prepare("SELECT value FROM meta WHERE key='schema_version'").get() as { value: string }
-    // P2-1（13-task）：SCHEMA_VERSION 4→5，v2 旧库打开一次到位升 5。
-    expect(v.value).toBe('5')
+    // issue #10：SCHEMA_VERSION 5→6，v2 旧库打开一次到位升 6。
+    expect(v.value).toBe('6')
     // P2-1（13-task A-3）：v4→v5 三列（slot_reason/f_sim/f_keep）随同一次
     // migrate 落地（DB-7 具体化判据之一；连续打开两遍不重复加列见下）。
     expect(cols.some(c => c.name === 'slot_reason')).toBe(true)
@@ -260,9 +261,9 @@ describe('P1-6 验收 1：v3 旧库升 v4 → metrics 表 + 两条索引、旧�
     expect((db.prepare('SELECT COUNT(*) AS n FROM tasks').get() as { n: number }).n).toBe(1)
     expect((db.prepare('SELECT COUNT(*) AS n FROM task_raw').get() as { n: number }).n).toBe(1)
     const v = db.prepare("SELECT value FROM meta WHERE key='schema_version'").get() as { value: string }
-    // P2-1（13-task）：SCHEMA_VERSION 4→5；v3 旧库打开升 5（含 metrics 表 +
-    // 三列，迁移一次到位）。
-    expect(v.value).toBe('5')
+    // issue #10：SCHEMA_VERSION 5→6；v3 旧库打开升 6（含 metrics 表 +
+    // 三列 + 任务身份两列，迁移一次到位）。
+    expect(v.value).toBe('6')
     // 连跑两遍（二次 open）不报错、数据不变（幂等）。
     db.close()
     const db2 = openDatabase(dbPath)
@@ -540,7 +541,8 @@ describe('P2-1 DB-7 v4→v5 三列迁移', () => {
     expect(cols.some(c => c.name === 'f_sim')).toBe(true)
     expect(cols.some(c => c.name === 'f_keep')).toBe(true)
     const v = db.prepare("SELECT value FROM meta WHERE key='schema_version'").get() as { value: string }
-    expect(v.value).toBe('5')
+    // issue #10：SCHEMA_VERSION 5→6。
+    expect(v.value).toBe('6')
     // 旧数据完整、旧字段不变。
     const row = getTask(db, 1)!
     expect(row.task_id).toBe(1)
@@ -597,6 +599,77 @@ describe('P2-1 DB-7 v4→v5 三列迁移', () => {
     expect(row.slot_reason).toBe('lru')
     expect(row.f_sim).toBeNull()
     expect(row.f_keep).toBeNull()
+    db.close()
+  })
+})
+
+// ===== issue #2：deleteOldTasks 参数上限——直接按 end_ts 删除，行数无上限 =====
+// 旧实现：先 SELECT 过期 id，再 `DELETE ... WHERE task_id IN (?, ?, ...)` 每 id
+// 绑一个变量 → 过期任务 > 参数上限（SQLite ≤32766 / node:sqlite
+// SQLITE_MAX_VARIABLE_NUMBER）时抛 "too many SQL variables"，清理被阻断且
+// 每轮重选整批、永远删不动。新实现：单条 DELETE 只绑 cutoff 一个变量；
+// deleteOldTasksReturningIds 用 DELETE RETURNING task_id 同语句返回被删 id，
+// 供 cleanupTimer 删除成功后同步内存（不再先扫一遍再删）。
+describe('issue-2 deleteOldTasks 参数上限', () => {
+  /** issue 复现 SQL：4 万条 end_ts=2 的 completed 任务（内存库）。 */
+  const seed40k = (db: DatabaseSync): void => {
+    db.exec(`
+      WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<40000)
+      INSERT INTO tasks(task_id,start_ts,end_ts,status,created_ts,updated_ts)
+      SELECT i,1,2,'completed',1,2 FROM n;
+    `)
+  }
+
+  it('4 万条积压一轮删净：不再抛 too many SQL variables，changes=40000，第二轮为 0', () => {
+    const db = openDatabase(':memory:')
+    seed40k(db)
+    // 旧实现此处抛 "too many SQL variables"（40000 个 id 各占一个变量）。
+    expect(deleteOldTasks(db, 3)).toBe(40000)
+    expect((db.prepare('SELECT COUNT(*) AS n FROM tasks').get() as { n: number }).n).toBe(0)
+    expect(deleteOldTasks(db, 3)).toBe(0) // 重复清理幂等
+    db.close()
+  })
+
+  it('issue 验收形态：4 万行 + 截止点上的任务 + running 任务——首轮删 40000、第二轮 0、另两条保留', () => {
+    const db = openDatabase(':memory:')
+    seed40k(db)
+    // 截止点上的任务：end_ts == cutoff，end_ts < cutoff 严格小于 → 不删。
+    db.prepare(`INSERT INTO tasks (task_id, start_ts, end_ts, status, created_ts, updated_ts) VALUES (99999, 1, 3, 'completed', 1, 2)`).run()
+    // running 任务：end_ts NULL，永不清。
+    db.prepare(`INSERT INTO tasks (task_id, start_ts, end_ts, status, created_ts, updated_ts) VALUES (100000, 2, NULL, 'running', 1, 2)`).run()
+    // 首轮：删 4 万（id 1..40000），返回被删 id 供内存同步。
+    const firstIds = deleteOldTasksReturningIds(db, 3)
+    expect(firstIds.length).toBe(40000)
+    expect(new Set(firstIds).size).toBe(40000) // 无重复 id
+    expect(Math.min(...firstIds)).toBe(1)
+    expect(Math.max(...firstIds)).toBe(40000)
+    // 第二轮：只剩截止点任务与 running，删 0，另两条保留。
+    expect(deleteOldTasks(db, 3)).toBe(0)
+    expect(deleteOldTasksReturningIds(db, 3)).toEqual([])
+    expect(getTask(db, 99999)).not.toBeNull()
+    expect(getTask(db, 100000)).not.toBeNull()
+    expect((db.prepare('SELECT COUNT(*) AS n FROM tasks').get() as { n: number }).n).toBe(2)
+    db.close()
+  })
+
+  it('deleteOldTasks 与 deleteOldTasksReturningIds 判据一致：同一截止值先扫后删，id 集合与旧 listExpiredTaskIds 相同', () => {
+    const db = freshDb('i2-consistent.sqlite')
+    const base = Date.now() - 60 * 60 * 1000
+    seedCompleted(db, 1, base, base + 1000)        // 过期 → 删
+    seedCompleted(db, 2, base + 60_000, base + 61_000) // 过期 → 删
+    seedCompleted(db, 3, base + 120_000, base + 150_000) // 未过期 → 留
+    upsertTask(db, { taskId: 4, startTs: base, status: 'running', createdTs: base }) // running → 留
+    // 旧形态：先 listExpiredTaskIds 再 deleteOldTasks（两次全量扫描）。
+    const expected = listExpiredTaskIds(db, base + 60_500)
+    expect(expected).toEqual([1]) // 只任务 1 过期（任务 2 end_ts=base+61_000 在 cutoff 后）
+    // 新形态：一次 DELETE RETURNING，id 集合与旧扫描一致。
+    expect(deleteOldTasksReturningIds(db, base + 60_500)).toEqual([1])
+    // 下一截止点推进后任务 2 过期（end_ts=base+61_000 < base+62_000）→ 删。
+    expect(deleteOldTasks(db, base + 62_000)).toBe(1)
+    expect(getTask(db, 1)).toBeNull()
+    expect(getTask(db, 2)).toBeNull()
+    expect(getTask(db, 3)).not.toBeNull() // end_ts=base+150_000 未过期
+    expect(getTask(db, 4)).not.toBeNull() // running 永不清
     db.close()
   })
 })

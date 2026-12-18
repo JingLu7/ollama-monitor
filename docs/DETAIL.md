@@ -8,11 +8,11 @@
   - `tasks` 表：结构化任务记录（~40 字段）
   - `task_raw` 表：每个任务的原始 journal 日志行（用于详情页展示）
   - schema 版本化，代码更新不丢数据；首次启动自动从旧 storage-domain 的 `.bak` 文件迁移
-- **数据源**：`journalctl -u ollama -f -o short-iso` 流式跟随，逐行解析
+- **数据源**：`journalctl -u ollama -f -o short-iso-precise` 流式跟随（微秒精度，峰值时间戳需要），逐行解析
 - **API**：Host 注册 `/api/ollama-monitor` 前缀路由
   - `GET /tasks?limit&offset&dayStart&dayEnd&status` — 任务列表（支持按天/时间段筛选）
   - `GET /task/<id>` — 单任务详情 + 原始日志行
-  - `GET /stats` — 今日统计 + 最近 7 天按天聚合
+  - `GET /stats` — 今日统计 + 按天聚合（`days` 按任务保留期返回，默认 30 天窗口内的已完成任务）
 
 ## UI
 
@@ -48,8 +48,13 @@
 
 | 字段 | 默认值 | 含义 |
 |---|---|---|
-| `retentionDays` | `7` | 任务历史保留天数（每小时清理过期任务及其原始日志） |
+| `taskRetentionDays` | `30` | 任务明细保留天数（每小时清理 `end_ts` 过期的**已结束**任务，running 永不清理；stats 的 `days` 聚合窗口同此） |
+| `rawRetentionDays` | `7` | 原始日志行保留天数（按行 ts 独立清理，过期且无未结束父任务的行才删） |
+| `retentionDays` | — | **旧键，废弃中**：新键存在时被忽略；新键缺失时只映射到 `rawRetentionDays`（`taskRetentionDays` 取默认 30，**不映射旧值**）。使用时启动打一次 deprecation 日志 |
 | `dbPath` | `~/.dsh/storages/ollama_monitor.sqlite` | SQLite 数据库路径 |
+| `staleAfterMinutes` | `30` | running 任务无后续事件超时置 stale（分钟，1–1440） |
+
+> 升级注意：旧版单一 `retentionDays: 7` 同时管任务与日志；分层后任务明细默认变 30 天（变长，非配置失效），原始日志仍 7 天。详见《部署与安装》配置项一节。
 
 ## 限制
 

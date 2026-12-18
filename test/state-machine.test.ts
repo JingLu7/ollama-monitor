@@ -214,9 +214,9 @@ describe('SM-2c 迟到 GIN/prompt-mem', () => {
     s.scanStale(T0 + 60 * MIN)
     expect(s.tasks.get(400)!.status).toBe('stale')
 
-    // 迟到 GIN：ts=T0+61min，窗口要求 task.startTs >= gin.ts - 2min=T0+59min——
-    // T0 不满足，getMostRecentActiveTask 匹配不到（窗口外），target=null，字段不补。
-    // 这正是"窗口外迟到事件不翻转"的语义；字段补全路径用窗口内 GIN 验证。
+    // 迟到 GIN：任务 400 从未 release（stale 收口不走 release 分支），
+    // 不在 HTTP 归属候选集（issue #12 起 GIN 只匹配 release 候选）→
+    // target=null，字段不补。这正是"无候选迟到事件不翻转"的语义。
     const ginLine = `${iso(T0 + 61 * MIN)} zigaa-Precision-5820-Tower ollama[4086349]: [GIN] 2026/12/14 - 10:31:00 | 200 |    4.48s |  192.168.10.239 | POST     "/v1/chat/completions"`
     s.processLine(ginLine)
     const task = s.tasks.get(400)!

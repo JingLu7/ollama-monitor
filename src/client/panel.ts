@@ -9,7 +9,7 @@
  * 已落地（client.js:364/408/454/551），连修复一起搬（1.44 协调口径）。
  */
 import * as React from 'react'
-import { fmtNum, fmtDuration, fmtMiB, fmtTime, fmtDate, dayStart, fmtDateInput, tri } from './format.ts'
+import { fmtNum, fmtDuration, fmtMiB, fmtTime, fmtDate, dayStart, fmtDateInput, buildDayFilterWindow, buildDrillQueryParams, tri } from './format.ts'
 import { journalWarning } from './journal-warning.ts'
 import { DetailView } from './detail.ts'
 import { AnomalyList } from './anomaly-list.ts'
@@ -17,10 +17,18 @@ import { GpuSidebar } from './gpu-sidebar.ts'
 import { ModelEventsSection, ResidentCard, fetchPsSnapshot, type PsSnapshot } from './model-events.ts'
 import { CacheHealthSection } from './cache-health.ts'
 import { S, type ApiTaskClient, type StatsClient } from './styles.ts'
+// issue #7：列表分页/轮询状态机纯逻辑（无 React 依赖，test/issue7-list-pagination.test.ts 直测）。
+import {
+  PAGE_SIZE, RequestSeq, applyListOutcome, derivePagination, fmtFreshnessWarning, fmtLoadedCount,
+  initialFreshness, isLoadMoreCurrent, listFilterParams, mergeTasks,
+  type ListFreshness, type PaginationState, type TasksListResponseClient,
+} from './list-state.ts'
 
 const h = React.createElement
 
-const API_LIST = '/api/ollama-monitor/tasks';
+// issue #7：列表走 v1 端点（带 total，支撑「已加载 X / 共约 Y」与加载更多；
+// 旧路径无 total 拿不到总量——《06》v1 与旧路径差异①）。
+const API_LIST = '/api/ollama-monitor/v1/tasks';
 const API_STATS = '/api/ollama-monitor/stats';
 const POLL_MS = 2000;
 
@@ -161,6 +169,14 @@ export function OllamaMonitorPanel() {
   const [selectedTaskId, setSelectedTaskId] = React.useState<number | null>(null);
   const [filter, setFilter] = React.useState<string>('all'); // 'all' | 'today' | 'week' | 'custom'
   const [customRange, setCustomRange] = React.useState<{ start: string; end: string }>({ start: '', end: '' });
+  // issue #5：自定义区间反向（start > end）时置 true——任务列表不查询、
+  // 筛选栏红字提示；anomaly-list 同样忽略时间筛选。
+  const [rangeReversed, setRangeReversed] = React.useState<boolean>(false);
+  // issue #5：统计下钻标记——点「最近 7 天」某日行时置该日的 dayStart，
+  // 任务列表查询改用 timeBy=end（完成时间筛选），与统计 days 按 end_ts
+  // 归天对齐（跨午夜任务从统计下钻才能对上计数）；手动改筛选即清除。
+  // null = 普通筛选（列表默认语义：按开始时间 start_ts）。
+  const [statsDrillDayStart, setStatsDrillDayStart] = React.useState<number | null>(null);
   // P1-5（11-task 阶段 3.1）：面板内视图切换——'tasks' 任务列表（默认）/
   // 'anomalies' 问题清单。复用现有筛选栏/返回逻辑，不新开路由或弹窗
   // （执行书决策 11）。切到清单时停任务列表轮询（省 fetch）。
@@ -181,31 +197,93 @@ export function OllamaMonitorPanel() {
   }, []);
 
   // Poll task list and stats
+  //
+  // issue #7 三处修复：
+  // ① 分页：v1 /tasks 带 total → 「已加载 X / 共约 Y」+ 加载更多按钮
+  //    （PAGE_SIZE=200 一页，load-more 按 offset 追加、按 taskId 去重）；
+  // ② 乱序防护：RequestSeq 单调序号，只有最新请求的响应允许落地
+  //    （第 1 轮慢响应 3s 不会覆盖第 2 轮 2.1s 的结果）；切换筛选
+  //    abort 在途请求（AbortController）+ 分页重置。轮询与加载更多
+  //    各走独立闸门（review 修复）：共用闸门时轮询 2s 一轮的领号会
+  //    作废慢于一个轮询周期的 loadMore 响应，整页静默丢失；
+  // ③ 过期可见：非 2xx/异常不再静默——保留旧数据 + applyListOutcome
+  //    状态机置 stale/failedNoData，提示条显示上次成功时间与连续失败
+  //    次数；恢复成功自动消除（状态只前进不回退）。
+  const [pagination, setPagination] = React.useState<PaginationState>({ loaded: 0, total: null, nextOffset: null });
+  const [freshness, setFreshness] = React.useState<ListFreshness>(initialFreshness);
+  const [loadMoreInFlight, setLoadMoreInFlight] = React.useState(false);
+  const [nowTs, setNowTs] = React.useState<number>(() => Date.now());
+  // 跨渲染稳定：序号闸门与在途请求控制器（筛选切换/卸载时 abort）。
+  const seqRef = React.useRef(new RequestSeq());
+  // review 修复：loadMore 独立闸门。与轮询共用闸门时，loadMore 领号后下一轮
+  // 轮询（2s）就领了更大号，慢于一个轮询周期的 loadMore 响应回来即被作废
+  // ——整页静默丢失、按钮点了没反应。独立闸门后轮询领号不再作废在途
+  // loadMore；筛选切换/卸载经 invalidate 作废（loadMoreEpochRef 同步 +1）。
+  const moreSeqRef = React.useRef(new RequestSeq());
+  // loadMore 代际戳：点击时快照当前 epoch，响应回来时不等则说明期间筛选
+  // 切换/卸载过（cleanup 已 invalidate），该页属于旧筛选 → 丢弃。
+  const loadMoreEpochRef = React.useRef(0);
+  const listAbortRef = React.useRef<AbortController | null>(null);
+  // 分页深度（已加载到第几页；0 = 只加载了第一页）。轮询刷新只刷第一页，
+  // 更深页保持用户已加载的内容（mergeTasks 去重合并）。
+  const pagesLoadedRef = React.useRef(0);
+  // tasks 镜像 ref：轮询回调里要读「当前已加载列表」做合并与 loaded 计数，
+  // setState 函数式更新拿不到合并后长度——所有 setTasks 都经 applyTasks
+  // 同步镜像（已加载数 = 镜像长度，去重后）。
+  const tasksRef = React.useRef<ApiTaskClient[]>([]);
+  const applyTasks = React.useCallback((next: ApiTaskClient[]) => {
+    tasksRef.current = next;
+    setTasks(next);
+  }, []);
+
   React.useEffect(() => {
     // P1-5：详情视图或问题清单视图时不轮询任务列表（清单有自己的轮询）。
     if (selectedTaskId !== null || view === 'anomalies') return; // Don't poll when viewing detail
     let alive = true;
     const tick = () => {
-      // Build query params based on filter
-      const params = new URLSearchParams();
-      params.set('limit', '200');
-      const now = Date.now();
-      if (filter === 'today') {
-        const todayStart = dayStart(now);
-        params.set('dayStart', String(todayStart));
-        params.set('dayEnd', String(todayStart + 24 * 3600 * 1000));
-      } else if (filter === 'week') {
-        params.set('dayStart', String(now - 7 * 24 * 3600 * 1000));
-      } else if (filter === 'custom' && customRange.start) {
-        params.set('dayStart', String(new Date(customRange.start).getTime()));
-        if (customRange.end) params.set('dayEnd', String(new Date(customRange.end).getTime() + 24 * 3600 * 1000));
+      // Build query params based on filter（issue #7：筛选参数变化即分页重置，
+      // 见下方 filterKey 依赖——本 effect 重跑时 tasks/pagination 已清空；
+      // issue #5：换算收口 buildDayFilterWindow，与 anomaly-list 共用同一
+      // 时间边界，本地日历解析、反向区间返回 null 不发请求）。
+      const params = listFilterParams(filter, customRange, Date.now(), statsDrillDayStart);
+      if (params === null) {
+        // 反向区间（start > end）：不发请求（保留上次列表），筛选栏红字提示。
+        setRangeReversed(true);
+        return;
       }
-      fetch(`${API_LIST}?${params}`, { cache: 'no-store' })
-        .then(r => r.ok ? r.json() : null)
-        .then((d: { tasks?: ApiTaskClient[]; busy?: boolean; journal?: import('./journal-warning.ts').JournalSnapshotClient } | null) => {
-          if (alive && d) { setTasks(d.tasks ?? []); setBusy(d.busy ?? false); setJournal(d.journal ?? null); }
+      setRangeReversed(false);
+      // 轮询刷新 = 第一页（offset=0）；加载更多走独立 fetchMore（不动本请求）。
+      params.set('offset', '0');
+      const seq = seqRef.current.next();
+      const ctrl = new AbortController();
+      listAbortRef.current?.abort(); // 取消上一轮在途请求（issue 建议「切换筛选时取消旧请求」）
+      listAbortRef.current = ctrl;
+      fetch(`${API_LIST}?${params}`, { cache: 'no-store', signal: ctrl.signal })
+        .then(r => {
+          if (!r.ok) throw new Error(`list http ${r.status}`);
+          return r.json() as Promise<TasksListResponseClient>;
         })
-        .catch(() => {});
+        .then((d) => {
+          // 序号闸门：非最新请求的响应丢弃（乱序防护——第 1 轮 3s 慢响应
+          // 晚于第 2 轮 2.1s 快响应到达时，第 1 轮已不是最新序号）。
+          if (!alive || !seqRef.current.isCurrent(seq)) return;
+          const page = d.tasks ?? [];
+          // 已加载多页时（pagesLoaded > 1）：本页是全局最新一页，与已加载
+          // 合并去重（轮询期间新任务插入会让 offset 窗口漂移，同一任务可能
+          // 跨页重复）；单页时直接替换。loaded 计数 = 合并后长度（去重后）。
+          const merged = pagesLoadedRef.current > 1 ? mergeTasks(page, tasksRef.current) : page;
+          applyTasks(merged);
+          setBusy(d.busy ?? false);
+          setJournal(d.journal ?? null);
+          setPagination(derivePagination(d, merged.length, PAGE_SIZE));
+          setFreshness(f => applyListOutcome(f, { kind: 'ok', now: Date.now() }));
+        })
+        .catch(() => {
+          // 非 2xx/网络异常：保留旧数据（不动 tasks），状态机记失败。
+          // abort 触发的 rejection 不算失败（筛选切换/卸载是主动行为）。
+          if (!alive || ctrl.signal.aborted || !seqRef.current.isCurrent(seq)) return;
+          setFreshness(f => applyListOutcome(f, { kind: 'fail', now: Date.now() }));
+        });
       fetch(API_STATS, { cache: 'no-store' })
         .then(r => r.ok ? r.json() : null)
         .then((d: StatsClient | null) => { if (alive && d) setStats(d); })
@@ -213,8 +291,84 @@ export function OllamaMonitorPanel() {
     };
     tick();
     const poll = setInterval(tick, POLL_MS);
-    return () => { alive = false; clearInterval(poll); };
-  }, [selectedTaskId, filter, customRange, view]);
+    // 上次成功时间展示需要秒级刷新（过期提示的「X 前」随时间增长）。
+    const clock = setInterval(() => { if (alive) setNowTs(Date.now()); }, 1000);
+    return () => {
+      alive = false;
+      clearInterval(poll);
+      clearInterval(clock);
+      listAbortRef.current?.abort(); // 卸载/筛选切换：取消在途请求
+      listAbortRef.current = null;
+      // 序号作废：effect 重跑后旧请求的迟到响应一律丢弃（双保险）。
+      seqRef.current.invalidate();
+    };
+    // statsDrillDayStart 进依赖（issue #5）：下钻锚点变化 → 查询列切换
+    // （timeBy=end + status=completed），旧 effect 的在途请求经 cleanup
+    // abort + 序号作废丢弃，新 effect 立即按新窗口重拉。
+  }, [selectedTaskId, filter, customRange, view, statsDrillDayStart]);
+
+  // issue #7：切换筛选重置分页——filter/customRange 变化时旧列表属于旧筛选，
+  // 混排会串天；分页与「已加载」计数一并清零（在途请求由上方 effect cleanup
+  // abort + 序号作废兜底）。
+  React.useEffect(() => {
+    // review 修复：loadMore 闸门与代际同步作废——在途「加载更多」属于旧筛选，
+    // 其响应不得落地（响应侧以 epoch 不等丢弃，这里 invalidate 双保险）。
+    loadMoreEpochRef.current += 1;
+    moreSeqRef.current.invalidate();
+    pagesLoadedRef.current = 0;
+    tasksRef.current = [];
+    setTasks([]);
+    setPagination({ loaded: 0, total: null, nextOffset: null });
+  }, [filter, customRange]);
+
+  /** 加载更多：按当前分页深度取下一页，追加合并（taskId 去重）。 */
+  const loadMore = React.useCallback(() => {
+    if (loadMoreInFlight) return;
+    const nextOffset = pagination.nextOffset;
+    if (nextOffset === null) return;
+    setLoadMoreInFlight(true);
+    // issue #5：与轮询同一换算点（buildDayFilterWindow 收口）——两处分页
+    // 窗口必须一致，否则翻页边界行会丢/重；下钻锚点同带（timeBy=end）。
+    const params = listFilterParams(filter, customRange, Date.now(), statsDrillDayStart);
+    if (params === null) {
+      // 反向区间（点加载更多前用户刚改成倒挂日期）：不发请求，红字提示。
+      setRangeReversed(true);
+      setLoadMoreInFlight(false);
+      return;
+    }
+    setRangeReversed(false);
+    params.set('limit', String(PAGE_SIZE));
+    params.set('offset', String(nextOffset));
+    // review 修复：loadMore 走独立闸门（moreSeqRef），不占轮询序号——
+    // 轮询每 2s 领号不再作废在途 loadMore（慢响应整页丢失的根因）。
+    const seq = moreSeqRef.current.next();
+    const epoch = loadMoreEpochRef.current;
+    void fetch(`${API_LIST}?${params}`, { cache: 'no-store' })
+      .then(r => {
+        if (!r.ok) throw new Error(`list http ${r.status}`);
+        return r.json() as Promise<TasksListResponseClient>;
+      })
+      .then((d) => {
+        // 双重校验（isLoadMoreCurrent 纯函数，测试直测）：① 独立闸门内
+        // 仍是最新 loadMore（并发点击去重）；② epoch 未变（筛选切换/卸载
+        // 过 → 该页属于旧筛选，丢弃）。轮询领号不再影响此判定。
+        if (!isLoadMoreCurrent(moreSeqRef.current.isCurrent(seq), epoch, loadMoreEpochRef.current)) return;
+        const page = d.tasks ?? [];
+        // 下一页都比已加载旧：已加载在前、下一页补后（taskId 去重）。
+        const merged = mergeTasks(tasksRef.current, page);
+        pagesLoadedRef.current += 1;
+        applyTasks(merged);
+        setPagination(derivePagination(d, merged.length, PAGE_SIZE));
+        setFreshness(f => applyListOutcome(f, { kind: 'ok', now: Date.now() }));
+      })
+      .catch(() => {
+        if (!isLoadMoreCurrent(moreSeqRef.current.isCurrent(seq), epoch, loadMoreEpochRef.current)) return;
+        setFreshness(f => applyListOutcome(f, { kind: 'fail', now: Date.now() }));
+      })
+      .finally(() => setLoadMoreInFlight(false));
+    // statsDrillDayStart 进依赖：下钻态下加载更多也要带 timeBy=end +
+    // status=completed（与轮询 effect 同窗口），锚点变化后取页口径一致。
+  }, [filter, customRange, loadMoreInFlight, pagination.nextOffset, statsDrillDayStart]);
 
   // P2-2（14-task A-6 / 拍板 #2）：当前驻留快照轮询（ollama /api/ps 代理）。
   // 间隔与面板一致 2s；快照语义（不存 metrics、不做折线）；ollama 不可达
@@ -244,15 +398,29 @@ export function OllamaMonitorPanel() {
   }, [filter]);
 
   // Group tasks by day for the list (must stay before any conditional return: hooks order).
+  // 下钻态（timeBy=end 生效）标记：分组按 endTs 而非 startTs——否则跨午夜
+  // 任务（D-1 日 23:00 开始、D 日 01:00 结束）会挂在「D-1 日」分组头下，
+  // 与点进来的 D 日行矛盾（审查低风险 2；纯展示错位，计数不受影响）。
+  // 判定与轮询 effect 同一函数（buildDrillQueryParams + buildDayFilterWindow），
+  // 两处不漂移。锚点只在点日行（custom）时置位、手改筛选即清除，非 custom
+  // 下锚点恒 null → 本值恒 false，与轮询判定一致。
+  const drillEnd = React.useMemo(() => {
+    if (statsDrillDayStart === null) return false;
+    const w = buildDayFilterWindow(filter, customRange, Date.now());
+    return buildDrillQueryParams(w, statsDrillDayStart) !== null;
+  }, [statsDrillDayStart, filter, customRange]);
+
   const groupedTasks = React.useMemo(() => {
     const groups = new Map<number, ApiTaskClient[]>();
     for (const task of tasks) {
-      const ds = dayStart(task.startTs);
+      // 下钻态按 endTs 分组（查询列同口径）；endTs 为 NULL 的行理论上进不了
+      // timeBy=end 窗口（SQL NULL 比较排除），防御回退 startTs 不丢行。
+      const ds = dayStart(drillEnd && task.endTs !== null ? task.endTs : task.startTs);
       if (!groups.has(ds)) groups.set(ds, []);
       groups.get(ds)!.push(task);
     }
     return [...groups.entries()].sort((a, b) => b[0] - a[0]);
-  }, [tasks]);
+  }, [tasks, drillEnd]);
 
   // Detail view（2026-12-17 修复：不再整页替换，中列显示详情、左右列保留）
 
@@ -303,7 +471,14 @@ export function OllamaMonitorPanel() {
                 borderBottom: '1px solid var(--dsw-alias-border-l1)',
                 fontSize: 11, flexWrap: 'wrap', cursor: 'pointer',
               },
-              onClick: () => { setFilter('custom'); setCustomRange({ start: fmtDateInput(day.dayStart), end: fmtDateInput(day.dayStart) }); },
+              onClick: () => {
+                // issue #5：点统计日行下钻——日期串按浏览器本地日历生成
+                // （fmtDateInput 已修，不再 toISOString 跳天）；同时记录
+                // 下钻锚点，任务列表查询改用 timeBy=end 与统计归天对齐。
+                setFilter('custom');
+                setCustomRange({ start: fmtDateInput(day.dayStart), end: fmtDateInput(day.dayStart) });
+                setStatsDrillDayStart(day.dayStart);
+              },
             },
               h('span', { style: { fontWeight: 600, color: 'var(--dsw-alias-label-primary)', minWidth: 40 } }, fmtDate(day.dayStart)),
               h('span', { style: S.label }, `${day.taskCount}`),
@@ -350,7 +525,9 @@ export function OllamaMonitorPanel() {
         h('span', { style: { fontSize: 12, color: 'var(--dsw-alias-label-secondary)' } }, '筛选:'),
         ...(['all', 'today', 'week', 'custom'] as const).map(f => h('button', {
           key: f,
-          onClick: () => setFilter(f),
+          // issue #5：手动切换筛选清除统计下钻锚点——回列表默认语义（按
+          // start_ts）；点日行下钻是唯一设置 timeBy=end 的入口。
+          onClick: () => { setStatsDrillDayStart(null); setFilter(f); },
           style: {
             padding: '3px 10px', cursor: 'pointer', fontSize: 12, borderRadius: 6,
             background: filter === f ? 'var(--dsw-alias-brand-primary)' : 'var(--dsw-alias-bg-layer-2)',
@@ -361,15 +538,17 @@ export function OllamaMonitorPanel() {
         filter === 'custom' ? h('span', { style: { display: 'flex', gap: 4, alignItems: 'center' } },
           h('input', {
             type: 'date', value: customRange.start,
-            onChange: e => setCustomRange(r => ({ ...r, start: e.target.value })),
+            onChange: e => { setStatsDrillDayStart(null); setCustomRange(r => ({ ...r, start: e.target.value })); },
             style: { fontSize: 12, padding: '2px 6px' },
           }),
           h('span', { style: { color: 'var(--dsw-alias-label-secondary)' } }, '至'),
           h('input', {
             type: 'date', value: customRange.end,
-            onChange: e => setCustomRange(r => ({ ...r, end: e.target.value })),
+            onChange: e => { setStatsDrillDayStart(null); setCustomRange(r => ({ ...r, end: e.target.value })); },
             style: { fontSize: 12, padding: '2px 6px' },
           }),
+          // issue #5：反向区间（start > end）红字提示——不静默倒挂查询。
+          rangeReversed ? h('span', { style: { fontSize: 12, color: 'var(--dsw-alias-state-error-primary)' } }, '开始日期不能晚于结束日期') : null,
         ) : null,
       ),
 
@@ -385,6 +564,18 @@ export function OllamaMonitorPanel() {
           border: `1px solid ${fg}`, fontSize: 12, color: fg,
           display: 'flex', alignItems: 'center', gap: 8,
         } }, w.text);
+      })(),
+
+      // issue #7：列表数据过期/获取失败警示条（保留旧数据时可见，恢复自动消除）。
+      (() => {
+        const w = fmtFreshnessWarning(freshness, nowTs);
+        if (w === null) return null;
+        const fg = 'var(--dsw-alias-state-warn-primary)';
+        return h('div', { style: {
+          marginBottom: 16, padding: '8px 12px', borderRadius: 6,
+          border: `1px solid ${fg}`, fontSize: 12, color: fg,
+          display: 'flex', alignItems: 'center', gap: 8,
+        } }, w);
       })(),
 
       // Today stats（仅任务视图）
@@ -426,7 +617,8 @@ export function OllamaMonitorPanel() {
       ? h(AnomalyList, { filter, customRange, onOpenTask: (taskId) => setSelectedTaskId(taskId) })
       : h('div', { ref: listRef, style: { flex: 1, minHeight: 0, overflowY: 'auto' } },
           groupedTasks.length === 0
-            ? h('div', { style: { padding: 24, color: 'var(--dsw-alias-label-secondary)', textAlign: 'center' } }, '暂无任务数据')
+            ? h('div', { style: { padding: 24, color: 'var(--dsw-alias-label-secondary)', textAlign: 'center' } },
+                freshness.failedNoData ? '数据获取失败，暂无数据（将自动重试）' : '暂无任务数据')
             : groupedTasks.map(([ds, dayTasks]) => h('div', { key: ds, style: { marginBottom: 16 } },
                 h('div', { style: { fontSize: 13, fontWeight: 600, marginBottom: 8, color: 'var(--dsw-alias-label-primary)' } },
                   `${fmtDate(ds)} (${dayTasks.length})`),
@@ -436,6 +628,27 @@ export function OllamaMonitorPanel() {
                   onClick: () => setSelectedTaskId(task.taskId),
                 })),
               )),
+          // issue #7：已加载数 + 加载更多（total 来自 v1 /tasks；近似值口径
+          // 「共约 N 条」——《06》通用约定，COUNT 与分页之间可能有新写入）。
+          groupedTasks.length > 0 || pagination.loaded > 0 ? h('div', {
+            style: {
+              display: 'flex', alignItems: 'center', gap: 10, padding: '8px 0 16px',
+              fontSize: 12, color: 'var(--dsw-alias-label-secondary)',
+            },
+          },
+            h('span', {}, fmtLoadedCount(pagination.loaded, pagination.total)),
+            pagination.nextOffset !== null ? h('button', {
+              onClick: () => loadMore(),
+              disabled: loadMoreInFlight,
+              style: {
+                padding: '3px 12px', cursor: loadMoreInFlight ? 'default' : 'pointer',
+                fontSize: 12, borderRadius: 6,
+                background: 'var(--dsw-alias-bg-layer-2)',
+                color: 'var(--dsw-alias-label-primary)',
+                border: '1px solid var(--dsw-alias-border-l1)',
+              },
+            }, loadMoreInFlight ? '加载中…' : '加载更多') : null,
+          ) : null,
         ),
     ), // ===== 中列结束 =====
 
