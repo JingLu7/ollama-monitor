@@ -85,3 +85,35 @@ describe('P2-1 验收 1c：per-slot 列表行文本', () => {
       .toBe('slot — · 1 任务 · 任务级命中率 — · token 级命中率 —')
   })
 })
+
+// ---- ④ issue #6：「最近 7 天」日行命中率/未知徽标显示规则 ----
+// 日行与今日统计卡共用 fmtCacheHitRate（分母 hits+misses，分母 0 → —）；
+// 未知单列 = taskCount − hits − misses（>0 才显示「未知N」）。
+// 与 panel.ts 日行渲染同形（issue6-stats-window.test.ts 有 DB 侧交叉核对）。
+import { fmtCacheHitRate } from '../src/client/format.ts'
+
+function dayRowText(day: { dayStart: number; taskCount: number; cacheHits: number; cacheMisses: number; truncated: number }): string {
+  const unknown = day.taskCount - day.cacheHits - day.cacheMisses
+  return `${day.taskCount} 命中 ${fmtCacheHitRate(day)}`
+    + (unknown > 0 ? ` 未知${unknown}` : '')
+    + (day.truncated > 0 ? ` 截断${day.truncated}` : '')
+}
+
+describe('issue #6：最近 7 天日行显示规则', () => {
+  it('混合三态：50% + 未知1（旧口径 33% 已废）', () => {
+    expect(dayRowText({ dayStart: 0, taskCount: 3, cacheHits: 1, cacheMisses: 1, truncated: 0 }))
+      .toBe('3 命中 50% 未知1')
+  })
+  it('全未知：— + 未知2（不再显示 0%）', () => {
+    expect(dayRowText({ dayStart: 0, taskCount: 2, cacheHits: 0, cacheMisses: 0, truncated: 0 }))
+      .toBe('2 命中 — 未知2')
+  })
+  it('纯未命中：0%，无未知徽标', () => {
+    expect(dayRowText({ dayStart: 0, taskCount: 2, cacheHits: 0, cacheMisses: 2, truncated: 0 }))
+      .toBe('2 命中 0%')
+  })
+  it('有截断：日行带截断徽标', () => {
+    expect(dayRowText({ dayStart: 0, taskCount: 1, cacheHits: 1, cacheMisses: 0, truncated: 1 }))
+      .toBe('1 命中 100% 截断1')
+  })
+})

@@ -9,7 +9,7 @@
  * 已落地（client.js:364/408/454/551），连修复一起搬（1.44 协调口径）。
  */
 import * as React from 'react'
-import { fmtNum, fmtDuration, fmtMiB, fmtTime, fmtDate, dayStart, fmtDateInput, buildDayFilterWindow, buildDrillQueryParams, tri } from './format.ts'
+import { fmtNum, fmtDuration, fmtMiB, fmtTime, fmtDate, dayStart, fmtDateInput, buildDayFilterWindow, buildDrillQueryParams, tri, fmtCacheHitRate, inRecentDays } from './format.ts'
 import { journalWarning } from './journal-warning.ts'
 import { DetailView } from './detail.ts'
 import { AnomalyList } from './anomaly-list.ts'
@@ -462,31 +462,44 @@ export function OllamaMonitorPanel() {
         } },
           h(GpuSidebar),
           // 7-day stats 移到左列（仅任务视图显示）
-          view === 'tasks' && stats && stats.days && stats.days.length > 0 ? h('div', { style: { ...S.card, cursor: 'default', marginTop: 12 } },
-            h('div', { style: S.sectionTitle }, '最近 7 天'),
-            stats.days.map(day => h('div', {
-              key: day.dayStart,
-              style: {
-                display: 'flex', gap: 8, padding: '4px 0',
-                borderBottom: '1px solid var(--dsw-alias-border-l1)',
-                fontSize: 11, flexWrap: 'wrap', cursor: 'pointer',
-              },
-              onClick: () => {
-                // issue #5：点统计日行下钻——日期串按浏览器本地日历生成
-                // （fmtDateInput 已修，不再 toISOString 跳天）；同时记录
-                // 下钻锚点，任务列表查询改用 timeBy=end 与统计归天对齐。
-                setFilter('custom');
-                setCustomRange({ start: fmtDateInput(day.dayStart), end: fmtDateInput(day.dayStart) });
-                setStatsDrillDayStart(day.dayStart);
-              },
-            },
-              h('span', { style: { fontWeight: 600, color: 'var(--dsw-alias-label-primary)', minWidth: 40 } }, fmtDate(day.dayStart)),
-              h('span', { style: S.label }, `${day.taskCount}`),
-              h('span', { style: { color: 'var(--dsw-alias-state-success-primary)' } },
-                `命中 ${day.taskCount > 0 ? ((day.cacheHits / day.taskCount) * 100).toFixed(0) : 0}%`),
-              day.truncated > 0 ? h('span', { style: { color: 'var(--dsw-alias-state-error-primary)' } }, `截断${day.truncated}`) : null,
-            )),
-          ) : null,
+          // issue #6：「最近 7 天」卡只展示今天及前 6 个自然日（inRecentDays
+          // 按自然日过滤，不是取前 7 条——稀疏日期下前 7 条会跨出窗口）。
+          // API 仍返回完整保留期数据（computeStats 不动），只是面板侧过滤。
+          view === 'tasks' && stats && stats.days ? (() => {
+            const recentDays = stats.days.filter(d => inRecentDays(d.dayStart));
+            if (recentDays.length === 0) return null;
+            return h('div', { style: { ...S.card, cursor: 'default', marginTop: 12 } },
+              h('div', { style: S.sectionTitle }, '最近 7 天'),
+              recentDays.map(day => {
+                // issue #6：命中率与 stats.ts bySlot 同口径 hits/(hits+misses)，
+                // 未知（cache_hit=null）不计分母、单列显示；分母 0 显示 —。
+                const unknown = day.taskCount - day.cacheHits - day.cacheMisses;
+                return h('div', {
+                  key: day.dayStart,
+                  style: {
+                    display: 'flex', gap: 8, padding: '4px 0',
+                    borderBottom: '1px solid var(--dsw-alias-border-l1)',
+                    fontSize: 11, flexWrap: 'wrap', cursor: 'pointer',
+                  },
+                  onClick: () => {
+                    // issue #5：点统计日行下钻——日期串按浏览器本地日历生成
+                    // （fmtDateInput 已修，不再 toISOString 跳天）；同时记录
+                    // 下钻锚点，任务列表查询改用 timeBy=end 与统计归天对齐。
+                    setFilter('custom');
+                    setCustomRange({ start: fmtDateInput(day.dayStart), end: fmtDateInput(day.dayStart) });
+                    setStatsDrillDayStart(day.dayStart);
+                  },
+                },
+                  h('span', { style: { fontWeight: 600, color: 'var(--dsw-alias-label-primary)', minWidth: 40 } }, fmtDate(day.dayStart)),
+                  h('span', { style: S.label }, `${day.taskCount}`),
+                  h('span', { style: { color: 'var(--dsw-alias-state-success-primary)' } },
+                    `命中 ${fmtCacheHitRate(day)}`),
+                  unknown > 0 ? h('span', { style: { color: 'var(--dsw-alias-label-secondary)' } }, `未知${unknown}`) : null,
+                  day.truncated > 0 ? h('span', { style: { color: 'var(--dsw-alias-state-error-primary)' } }, `截断${day.truncated}`) : null,
+                );
+              }),
+            );
+          })() : null,
         )
       : null,
 
@@ -585,8 +598,9 @@ export function OllamaMonitorPanel() {
           h(StatBlock, { label: '任务数', value: fmtNum(stats.today.taskCount) }),
           h(StatBlock, { label: 'Prompt tokens', value: fmtNum(stats.today.promptTokens) }),
           h(StatBlock, { label: '输出 tokens', value: fmtNum(stats.today.outputTokens) }),
-          h(StatBlock, { label: '缓存命中率', value: stats.today.taskCount > 0
-            ? ((stats.today.cacheHits / stats.today.taskCount) * 100).toFixed(0) + '%' : '—',
+          // issue #6：今日命中率与 bySlot/每日行共用 fmtCacheHitRate
+          // （分母 hits+misses，未知不计分母；分母 0 → —，不再显示 0%）。
+          h(StatBlock, { label: '缓存命中率', value: fmtCacheHitRate(stats.today),
             sub: `命中 ${stats.today.cacheHits} · 未命中 ${stats.today.cacheMisses}` }),
           h(StatBlock, { label: '缓存读取', value: fmtNum(stats.today.cacheReadTokens) + ' tok' }),
         ),
