@@ -13,8 +13,9 @@
  *   unmatched 集合维护——全部按 index.js 现状代码搬（03/04 已落地的修复连
  *   修复一起搬），不新写逻辑。
  *
- * 留在 host 的（碰 Map/DB，非纯函数）：getMostRecentActiveTask/getOrCreateTask/
- * rowToTask/checkBusy/scanStale/startupReconcile/persistTask——见 service.ts。
+ * 留在 host 的（碰 Map/DB，非纯函数）：getMostRecentActiveTask/matchHttpCandidate/
+ * getOrCreateTask/rowToTask/checkBusy/scanStale/startupReconcile/persistTask——
+ * 见 service.ts。
  */
 import type { MemoryTask, TaskEvent, PendingSlotDecision } from './types.ts'
 
@@ -25,8 +26,16 @@ import type { MemoryTask, TaskEvent, PendingSlotDecision } from './types.ts'
 export interface ApplyEventContext {
   /** 取/建任务记录（taskId 有值的事件）。 */
   getOrCreateTask(taskId: number): MemoryTask
-  /** GIN/prompt-mem 匹配：start_ts 在 ts 前 2 分钟窗内、start_ts 最大的待匹配任务。 */
+  /** prompt-mem 匹配：start_ts 在 ts 前 2 分钟窗内、start_ts 最大的待匹配任务。 */
   getMostRecentActiveTask(ts: number | null): MemoryTask | null
+  /**
+   * issue #12（P0-4 精确化批 B-1）：GIN HTTP 归属候选匹配——从"近期 release
+   * 且尚未挂 HTTP 字段"的候选集里选任务（service 侧 httpCandidates 集合，
+   * 与 prompt-mem 的 unmatched 集合分离）。匹配成功即从候选集消费；
+   * 歧义（时长核对不出唯一最近者）返回 null 保留未归属，不猜。
+   * seconds 为 GIN 行的推理时长（秒），仅多候选时用于核对。
+   */
+  matchHttpCandidate(ts: number | null, seconds: number): MemoryTask | null
   /** 本地 IP 集合（httpLocal 判定）。 */
   localIps: string[]
   /** 落库（fire-and-forget，错误由 host 侧记日志）。 */
@@ -213,12 +222,11 @@ export function applyEvent(task: MemoryTask | null, event: TaskEvent, ctx: Apply
           // currentTaskId——防 release 后到达的无主行（sampler 参数行等）
           // 落错到它名下（B1 止血）。该清理由 service 侧 processLine 消费
           // （currentTaskId 是 service 状态，不在本纯函数内）。
-          // 注意：任务【不】在此移出待匹配集合——真实 journal 里 GIN 行在
-          // release 之后到达（99.3% 同秒、release 先 GIN 后），若 release 即
-          // 移出，单任务回归的 GIN 行将匹配不到任务、http 字段不再挂上，
-          // 击穿需求方向验收口径 1「单任务回归不变」与执行书 AT-6。并发错配
-          // 的防护（「最近 release 且未挂过」）属精确化批 B-1（执行书 §三），
-          // 止血批不碰匹配规则本身（执行书 §二 A-6）。详见执行日志决定 3。
+          // 注意：任务仍留在 prompt-mem 待匹配集合（unmatched）——真实 journal
+          // 里 GIN/prompt-mem 行在 release 之后到达（99.3% 同秒、release 先
+          // GIN 后），release 即移出会让 prompt-mem 匹配不到任务。GIN 的 HTTP
+          // 归属走独立的 release 候选集（matchHttpCandidate，issue #12 起），
+          // 不依赖 unmatched。详见执行日志决定。
           // Determine cache hit from cached tokens vs prompt tokens.
           if (task.cacheHit === null && task.cachedTokens !== null && task.promptTokens !== null && task.promptTokens > 0) {
             const ratio = task.cachedTokens / task.promptTokens
@@ -239,10 +247,13 @@ export function applyEvent(task: MemoryTask | null, event: TaskEvent, ctx: Apply
     case 'gin': {
       // P0-4 A-3-2：只有推理请求（inference=true）参与任务匹配；
       // GET/HEAD/非推理 POST 只落原始日志（processLine 末尾按 currentTaskId）。
-      // 止血批有意保留现有 getMostRecentActiveTask 匹配（执行书 §二 A-6：
-      // 只堵「落错任务 + GET 污染 + 时长吞零」，30s 窗规则替换在精确化批）。
+      // issue #12（P0-4 精确化批 B-1）：HTTP 归属改从 release 候选集
+      // （httpCandidates，service 侧 matchHttpCandidate）匹配——30s 窗按
+      // end_ts 匹配、匹配成功即消费、歧义保留未归属；不再走
+      // getMostRecentActiveTask（那套 start_ts 120s 窗只留给 prompt-mem，
+      // tokens 对齐在精确化批 B-2）。
       if (event.data.inference === true) {
-        const target = ctx.getMostRecentActiveTask(event.ts)
+        const target = ctx.matchHttpCandidate(event.ts, event.data.seconds)
         if (target !== null) {
           target.httpStatus = event.data.status
           target.httpSeconds = event.data.seconds
@@ -269,7 +280,8 @@ export function applyEvent(task: MemoryTask | null, event: TaskEvent, ctx: Apply
     }
     case 'prompt-mem': {
       // P0-4 A-2：prompt-mem 行同样按匹配结果落原始行（止血批仍走
-      // getMostRecentActiveTask；tokens 对齐在精确化批 B-2）。
+      // getMostRecentActiveTask——issue #12 只把 GIN 的 HTTP 归属切到
+      // release 候选集；prompt-mem 的 tokens 对齐/指针去重在精确化批 B-2）。
       const target = ctx.getMostRecentActiveTask(event.ts)
       if (target !== null) {
         if (target.memoryMiB === null || event.data.mib > target.memoryMiB) {

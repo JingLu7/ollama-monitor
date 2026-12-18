@@ -13,8 +13,9 @@
  * 调用点保留（状态机入口），内部改调 applyEvent（src/state-machine.ts）。
  * journal 生命周期拆去 src/host/journal.ts（JournalFollower）。
  *
- * 不做：不引入 /v1/ 新路由（05 已落地，只搬）；不动 P0-4 匹配规则（精确化批
- * 留后）；不修 catch 吞错以外的任何行为——只把裸吞 catch 改为带前缀日志
+ * 不做：不引入 /v1/ 新路由（05 已落地，只搬）；prompt-mem 匹配仍走
+ * getMostRecentActiveTask 止血批规则（tokens 对齐留精确化批 B-2）；不修
+ * catch 吞错以外的任何行为——只把裸吞 catch 改为带前缀日志
  * （《04-开发规格书》编码规范 2「裸吞要改成带上下文日志」）。
  */
 import { networkInterfaces } from 'node:os'
@@ -99,6 +100,14 @@ function resolveRetention(config: { retentionDays?: number; taskRetentionDays?: 
 }
 
 /**
+ * issue #12（P0-4 精确化批 B-1）：GIN HTTP 归属候选窗口（ms）。release 后
+ * 30s 内到达的推理 GIN 行才参与归属匹配；B-1 定稿依据（04-task 执行书 §三）：
+ * 生产回放 99.8% 配对、99.3% release 与 GIN 同秒。超出窗口的 GIN 行按无
+ * 候选处理（保留未归属，不猜）。
+ */
+const HTTP_CANDIDATE_WINDOW_MS = 30_000
+
+/**
  * Follows the ollama journal, maintains a task state machine in SQLite,
  * keeps raw journal lines per task, and serves snapshots over HTTP.
  */
@@ -128,13 +137,23 @@ export class OllamaMonitor extends Service {
    */
   tasks: Map<number, MemoryTask>
   /**
-   * P0-4 A-1 待匹配集合：GIN/prompt-mem 匹配只扫此 Set（上游 taskId -> true）。
-   * task-start 时加入；release 完成时移除（该任务不再被 GIN/prompt-mem
-   * 匹配到）；cleanupTimer 删 DB 行时同步清理。不给任务对象加 matched
-   * 语义位，改动面最小（执行书 §二 A-1 定稿、§七留痕 5）。
-   * issue #10：键仍是上游 taskId（与 tasks Map 同键空间）。
+   * P0-4 A-1 待匹配集合：prompt-mem 匹配只扫此 Set（上游 taskId -> true）。
+   * task-start 时加入；cleanupTimer 删 DB 行时同步清理。GIN 的 HTTP 归属
+   * **不走**此集合（issue #12 起走 httpCandidates，两集合分离）。
+   * issue #10：键是上游 taskId（与 tasks Map 同键空间）。
    */
   unmatched: Set<number>
+  /**
+   * issue #12（P0-4 精确化批 B-1）：GIN HTTP 归属候选集（**实例 id** ->
+   * release 时刻 endTs）。与 unmatched 分离：release 完成时加入、匹配成功
+   * 即消费、超 30s 窗淘汰、cleanupTimer 删 DB 行时同步清理。规模只随近期
+   * 流量变化，不再随历史任务累积。
+   * issue #10 合并：键用**实例 id**（task.taskId，与 tasks 表主键/raw/
+   * anomaly 关联同口径）——tasks Map 以上游 id 为键，匹配时经 instanceUpstream
+   * 反查上游 id 再查 tasks；匹配到但上游条目已指向**新实例**（同上游 id 重启
+   * 换实例）→ 懒淘汰不归属，旧实例的迟到 GIN 不落到新实例名下。
+   */
+  httpCandidates: Map<number, number>
   /**
    * issue #10 审查修复（低风险）：**实例 id → 上游 id** 反查索引，与 tasks
    * Map 同步维护（set 时写、delete 时删）。cleanupTimer 清理被删实例时按
@@ -225,6 +244,7 @@ export class OllamaMonitor extends Service {
 
     this.tasks = new Map()
     this.unmatched = new Set()
+    this.httpCandidates = new Map()
     this.instanceUpstream = new Map()
     this.localIps = this.detectLocalIps()
     this.bootTs = Date.now()
@@ -294,6 +314,7 @@ export class OllamaMonitor extends Service {
         // getMostRecentActiveTask 每次 O(n) 全量扫，长期运行劣化。
         // issue #2 + issue #10：删除+取 id+内存同步收口到 cleanupTasks，
         // 便于测试直接调用验证（定时器载体下 Service.init 不跑）。
+        // issue #12：cleanupTasks 内同步清理 httpCandidates 候选集。
         this.cleanupTasks()
         // 2026-12-16：GPU 采样清理（复用 cleanupTimer，不另起定时器）。
         // P1-6 归属：随 raw 层（rawRetentionMs）——GPU 采样是短期遥测明细、
@@ -572,6 +593,8 @@ export class OllamaMonitor extends Service {
     const ctx: ApplyEventContext = {
       getOrCreateTask: (taskId) => this.getOrCreateTask(taskId),
       getMostRecentActiveTask: (ts) => this.getMostRecentActiveTask(ts),
+      // issue #12（P0-4 精确化批 B-1）：GIN HTTP 归属候选匹配（release 候选集）。
+      matchHttpCandidate: (ts, seconds) => this.matchHttpCandidate(ts, seconds),
       localIps: this.localIps,
       persistTask: (t) => this.persistTask(t),
       checkBusy: () => this.checkBusy(),
@@ -595,9 +618,12 @@ export class OllamaMonitor extends Service {
       this.pendingSlot = null
     }
 
-    // P0-4 A-1：task-start 进入待匹配集合（applyEvent 不碰 service 状态）。
+    // P0-4 A-1：task-start 只进 prompt-mem 待匹配集合（applyEvent 不碰
+    // service 状态）。HTTP 归属候选在 release 完成时进 httpCandidates
+    // （issue #12），task-start 不进——未结束任务的 GIN 响应尚不存在。
     // issue #10：unmatched/currentTaskId/SSE 全部用**上游 id**（task.ollamaTaskId）
-    // ——键空间是上游 id，与 tasks Map 同口径；实例 id 只用于 raw/anomaly 关联。
+    // ——键空间是上游 id，与 tasks Map 同口径；实例 id 只用于 raw/anomaly 关联
+    // 与 HTTP 归属候选集（httpCandidates 键，见 release 分支）。
     if (event.kind === 'task-start' && task !== null) {
       this.unmatched.add(task.ollamaTaskId)
       this.busy = true
@@ -620,6 +646,12 @@ export class OllamaMonitor extends Service {
     if (event.kind === 'release' && task !== null && task.status === 'completed') {
       if (this.currentTaskId === task.ollamaTaskId) this.currentTaskId = null
       this.checkBusy()
+      // issue #12（P0-4 精确化批 B-1）：release 完成即进 HTTP 归属候选集
+      // （taskId -> endTs）。GIN 行在 release 之后到达（99.3% 同秒），
+      // 30s 窗内由 matchHttpCandidate 消费；重复 release（stale 终态守卫
+      // 不拦字段补全路径）endTs 未被改写、重放同一值幂等。endTs 为空
+      // （理论上不会发生，completed 必经 release 赋 endTs）时不入集。
+      if (task.endTs !== null) this.httpCandidates.set(task.taskId, task.endTs)
       // P2-5（16-task 执行书 A-2）：SSE task-end 事件。totalMs/cacheHit 可空
       // 直发不做延迟攒批（拍板 #6：可空理由是"极少数缺失 + 防乱序防御"，
       // 实测 99.9%+ release 时已可用）。stale 终态守卫下迟到 release 不翻转
@@ -670,7 +702,9 @@ export class OllamaMonitor extends Service {
     // "release 时统一写"（三类信号到达时机不同：truncated 在 release、swa 在
     // 任务中途、5xx 在 release 之后晚到）。INSERT OR IGNORE 幂等（唯一索引
     // 去重，journal 重放条数不变）。ts=null 的事件不落（无时间戳无法去重）。
-    this.recordAnomalies(event)
+    // issue #12：传入状态机同一次匹配结果（result.rawLineTaskId）——5xx 归属
+    // 与 HTTP 字段归属用同一匹配，不再二次查找。
+    this.recordAnomalies(event, result.rawLineTaskId)
   }
 
   /**
@@ -685,10 +719,15 @@ export class OllamaMonitor extends Service {
    * detail 一句话人可读、不含敏感内容（《06》四.1）；5xx 行记原始时长字符串
    * （durationRaw），不依赖 http_seconds 数值（复合时长解析失败落 0，另案卡片 55）。
    *
+   * @param rawLineTaskId 状态机同一次匹配结果（ApplyResult.rawLineTaskId）：
+   *   GIN 5xx 归属与 HTTP 字段归属共用（issue #12「将同一匹配结果传给 raw
+   *   和异常写入」）。非 GIN 事件恒 null。
+   *   issue #10：该值是**实例 id**（state-machine 经 ctx.rawTaskIdOf 转换），
+   *   anomalies 按实例关联同口径；SSE 输出需经 instanceUpstream 归一为上游 id。
    * issue #10（任务身份）：DB 写入按**实例 id**（anomalies.task_id 与 task_raw
    * 同口径，详情/异常列表按实例关联）；SSE 广播仍按**上游 id**（前端兼容）。
    */
-  private recordAnomalies(event: TaskEvent): void {
+  private recordAnomalies(event: TaskEvent, rawLineTaskId: number | null): void {
     if (event.ts === null) return
     const t = event.ts
     try {
@@ -715,10 +754,24 @@ export class OllamaMonitor extends Service {
         }
         case 'gin': {
           if (event.data.status >= 500) {
-            // 归属：GIN 行无 taskId，按状态机同一匹配（getMostRecentActiveTask，
-            // P0-4 时间窗，精度受限见《06》四.4）。匹配不到 → 哨兵 -1 + detail
-            // 记路径+状态码+IP+原始时长字符串（《06》四.4 无归属 5xx 必做）。
-            const target = this.getMostRecentActiveTask(t)
+            // 归属：GIN 行无 taskId，用状态机同一次匹配结果（rawLineTaskId，
+            // issue #12 起为 release 候选集匹配）——不再单独查找：匹配成功
+            // 即已消费候选，二次查找只会落空或错配。非推理 5xx（inference=
+            // false）不进候选匹配 → 按无归属落（与 P0-4 inference 过滤同一
+            // 口径）。匹配不到 → 哨兵 -1 + detail 记路径+状态码+IP+原始时长
+            // 字符串（《06》四.4 无归属 5xx 必做）。
+            // issue #10：rawLineTaskId 是**实例 id**（state-machine 经
+            // ctx.rawTaskIdOf 转换）——tasks Map 以上游 id 为键，经
+            // instanceUpstream 反查上游 id 再取当前实例（任务已被清理时反查
+            // 不到 → 无归属，同哨兵路径）。
+            let target: MemoryTask | null = null
+            if (rawLineTaskId !== null) {
+              const upstreamId = this.instanceUpstream.get(rawLineTaskId)
+              if (upstreamId !== undefined) {
+                const mem = this.tasks.get(upstreamId)
+                if (mem !== undefined && (mem.taskInstanceId ?? mem.taskId) === rawLineTaskId) target = mem
+              }
+            }
             if (target !== null) {
               // issue #10：DB 写实例 id、SSE 写上游 id。
               const inst = target.taskInstanceId ?? target.taskId
@@ -884,6 +937,69 @@ export class OllamaMonitor extends Service {
   }
 
   /**
+   * issue #12（P0-4 精确化批 B-1，04-task 执行书 §三 B-1）：GIN HTTP 归属
+   * 候选匹配。候选集 httpCandidates 在 release 完成时加入（**实例 id** ->
+   * endTs），只从"近期 release 且尚未挂 HTTP 字段"的任务里选：
+   * - 30s 窗（HTTP_CANDIDATE_WINDOW_MS，B-1 定稿）：按 end_ts 匹配，不按
+   *   start_ts——GIN 行在 release 之后到达，长推理（分钟级）的 GIN 距开始
+   *   可达数分钟，旧规则（start_ts 120s 窗）把"release 仅 1 秒前"的任务排除，
+   *   生产实证 http_status 长期 NULL（issue #12 复现：3m1s 请求丢归属）。
+   * - 匹配成功即消费（从候选集删除）：一个任务只挂一次 HTTP 字段，重复 GIN
+   *   不覆盖旧值；候选集规模随近期流量、不随历史任务累积。
+   * - 多候选时按 GIN 时长核对：|seconds*1000 − (endTs − startTs)| 差值最小
+   *   者胜，唯一最小才消费；打平保留未归属（不猜）。seconds ≤ 0（复合时长
+   *   解析失败）时退化为最近 endTs（B-1 的近因兜底）。
+   * - 懒淘汰：超过窗口、任务已不在内存、已挂过 HTTP 字段的候选随手清掉。
+   * issue #10 合并：候选集键是**实例 id**（task.taskId）——tasks Map 以上游
+   *   id 为键，经 instanceUpstream 反查上游 id 再查 tasks；候选实例与上游
+   *   当前实例不一致（同上游 id 重启换实例）→ 懒淘汰，旧实例的迟到 GIN
+   *   不落到新实例名下。
+   */
+  matchHttpCandidate(ts: number | null, seconds: number): MemoryTask | null {
+    if (ts === null) return null
+    const now = ts
+    // 懒淘汰 + 收集存活候选（一次遍历完成，不另起定时器）。
+    const live: { task: MemoryTask; endTs: number }[] = []
+    for (const [id, endTs] of this.httpCandidates) {
+      if (now - endTs > HTTP_CANDIDATE_WINDOW_MS) { this.httpCandidates.delete(id); continue }
+      // issue #10：键是实例 id——反查上游 id 再查 tasks Map；条目已不是
+      // 该实例（任务被清理/重启换实例）→ 候选作废。
+      const upstreamId = this.instanceUpstream.get(id)
+      const task = upstreamId !== undefined ? this.tasks.get(upstreamId) : undefined
+      if (task === undefined || task.taskId !== id || task.httpStatus !== null) { this.httpCandidates.delete(id); continue }
+      live.push({ task, endTs })
+    }
+    if (live.length === 0) return null
+    if (live.length === 1) {
+      this.httpCandidates.delete(live[0]!.task.taskId)
+      return live[0]!.task
+    }
+    // 多候选：时长核对。seconds ≤ 0（parser 复合时长解析失败落 0）无法核对，
+    // 退化为最近 endTs（B-1 近因兜底，与止血批语义同向）。
+    let pick: { task: MemoryTask; endTs: number } | null = null
+    if (seconds <= 0) {
+      for (const c of live) if (pick === null || c.endTs > pick.endTs) pick = c
+    } else {
+      const durationMs = seconds * 1000
+      let best: { task: MemoryTask; endTs: number } | null = null
+      let bestDiff = Number.POSITIVE_INFINITY
+      let tie = false
+      for (const c of live) {
+        const startTs = c.task.startTs
+        if (startTs === null) continue
+        const diff = Math.abs(durationMs - (c.endTs - startTs))
+        if (diff < bestDiff) { bestDiff = diff; best = c; tie = false }
+        else if (diff === bestDiff) tie = true
+      }
+      // 歧义（时长核对打平）保留未归属：不消费候选，宁缺勿错。
+      if (best !== null && !tie) pick = best
+    }
+    if (pick === null) return null
+    this.httpCandidates.delete(pick.task.taskId)
+    return pick.task
+  }
+
+  /**
    * issue #10 审查修复（低风险）：维护实例 id → 上游 id 反查索引（与
    * tasks Map 同步）。重启换实例时同一上游 id 的旧索引项被新实例覆盖
    * （Map.set 同键覆盖）——cleanup 反查只关心当前实例，旧实例行不在内存、
@@ -902,12 +1018,17 @@ export class OllamaMonitor extends Service {
    * - issue #10：返回的 task_id 是**实例 id**（tasks 表主键）——内存 tasks
    *   Map 以上游 id 为键，经 instanceUpstream 反查索引 O(1) 取上游 id 再删；
    *   被删的是旧实例（非当前）时索引反查不到（索引只指当前实例），跳过。
+   * - issue #12：被清理实例的 HTTP 归属候选（httpCandidates 同键）同步删除；
+   *   另做窗口兜底淘汰——超过 30s 窗的候选不再可能被匹配到（matchHttpCandidate
+   *   到达时也会逐条懒淘汰），这里把长期无 GIN 到达的残留一并清掉，候选
+   *   规模恒随近期流量、不随历史累积。
    * 返回被删实例 id 列表（测试/观测用）。
    */
   cleanupTasks(): number[] {
     const taskCutoff = Date.now() - this.taskRetentionMs
     const expiredIds = deleteOldTasksReturningIds(this.db, taskCutoff)
     for (const instanceId of expiredIds) {
+      this.httpCandidates.delete(instanceId)
       const upstreamId = this.instanceUpstream.get(instanceId)
       if (upstreamId !== undefined) {
         this.tasks.delete(upstreamId)
@@ -915,20 +1036,25 @@ export class OllamaMonitor extends Service {
         this.instanceUpstream.delete(instanceId)
       }
     }
+    // issue #12：窗口兜底淘汰（长期无 GIN 到达的残留候选）。
+    for (const [id, endTs] of this.httpCandidates) {
+      if (Date.now() - endTs > HTTP_CANDIDATE_WINDOW_MS) this.httpCandidates.delete(id)
+    }
     return expiredIds
   }
 
   /** Get the most recent task whose start is within a time window before `ts`.
    *  GIN/prompt-mem lines arrive after release, so match by recency, not status.
    *
-   *  P0-4 A-0 前提注释（执行书 §二 A-0）：GIN/prompt-mem 时间窗匹配基于
-   *  NUM_PARALLEL=1（单 slot 串行）前提；本机已实证 override.conf
-   *  OLLAMA_NUM_PARALLEL=1（讨论书 §二）。并发调大后必须改用精确关联
-   *  （P0-4 精确化批：30s 窗「最近 release 且未挂过」+ end_ts 匹配），
-   *  否则归属不可靠——密集任务下「最近开始」会指到下一个任务。
    *
-   *  P0-4 A-1：匹配只扫待匹配集合 this.unmatched（task-start 加入、release
-   *  完成移除、cleanup 同步清理），不再全量遍历 this.tasks。 */
+   * issue #12 起 GIN 的 HTTP 归属**不再走这里**（改走 matchHttpCandidate
+   * 的 release 候选集），本方法只服务 prompt-mem 行；其 tokens 对齐/指针
+   * 首现去重在精确化批 B-2。
+   *
+   *  P0-4 A-0 前提注释（执行书 §二 A-0）：时间窗匹配基于 NUM_PARALLEL=1
+   *  （单 slot 串行）前提；本机已实证 override.conf OLLAMA_NUM_PARALLEL=1
+   *  （讨论书 §二）。并发调大后 prompt-mem 匹配同样需精确化（B-2），否则
+   *  密集任务下「最近开始」会指到下一个任务。 */
   getMostRecentActiveTask(ts: number | null): MemoryTask | null {
     const windowMs = 120_000 // 2 minutes
     let mostRecent: MemoryTask | null = null

@@ -159,6 +159,8 @@ describe('IT-5 P1-6 清理分表编排', () => {
       s.tasks.delete(upstreamId)
       s.unmatched.delete(upstreamId)
       s.instanceUpstream.delete(instanceId)
+      // issue #12：被清理实例的 HTTP 归属候选同步删除（与 cleanupTasks 同构）。
+      s.httpCandidates.delete(instanceId)
     }
     // 断言：completed 任务 1 被删；running 任务 2 在；任务 2 的 raw 不动。
     expect(queryTasks(s.db, {}).map(t => t.task_id)).toEqual([2])

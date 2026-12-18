@@ -169,10 +169,13 @@ describe('TI-1 同一 taskId 再次开始保留两个实例', () => {
   it('新实例不继承 HTTP/缓存/进度字段（GIN/prompt 行挂到新实例）', () => {
     const s = fresh('ti1c.sqlite')
     feed(s, taskStartLine(8, T0))
-    // 旧实例期间：prompt + GIN 响应（httpStatus 挂上）。
+    // 旧实例期间：prompt + release + GIN 响应（httpStatus 挂上）。
+    // GIN 在 release 之后到达（issue #12 起 HTTP 归属只从 release 候选集
+    // 匹配——running 任务的 GIN 不进候选，本测试验证的是"归属字段按实例
+    // 隔离"：旧实例挂上、新实例不继承）。
     feed(s, newPromptLine(8, T0 + 1000, 1000))
-    feed(s, ginLine(T0 + 2000, 200, '4.48s', '192.168.10.239', 'POST', '/v1/chat/completions'))
     feed(s, releaseLine(8, T0 + 3 * 60_000, 200))
+    feed(s, ginLine(T0 + 3 * 60_000 + 1000, 200, '4.48s', '192.168.10.239', 'POST', '/v1/chat/completions'))
     // 新实例：开始 + prompt。
     feed(s, taskStartLine(8, T0 + 4 * 60_000))
     feed(s, newPromptLine(8, T0 + 4 * 60_000 + 500, 2000))
@@ -187,6 +190,11 @@ describe('TI-1 同一 taskId 再次开始保留两个实例', () => {
     expect(secondFull.prompt_tokens).toBe(2000)
     expect(secondFull.http_path).toBeNull()
     expect(secondFull.cache_hit).toBeNull()
+    // GIN 原始行按实例关联：落旧实例（匹配结果的实例 id），不混入新实例。
+    const oldRaw = getRawLines(s.db, first!.task_id)
+    expect(oldRaw.some(r => r.line.includes('[GIN]'))).toBe(true)
+    const newRaw = getRawLines(s.db, second!.task_id)
+    expect(newRaw.some(r => r.line.includes('[GIN]'))).toBe(false)
   })
 })
 
