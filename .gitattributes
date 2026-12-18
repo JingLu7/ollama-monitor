@@ -1,0 +1,15 @@
+# 行尾统一（issue #3）：仓库内文本文件一律 LF 入库。
+# Windows 检出默认 autocrlf=true 会把 checkout 转成 CRLF——fixtures/*.log
+# 曾被转成 w/crlf，测试按 LF 切分后行尾残留 \r，parser 的 `$` 锚点（无 m
+# 标志）不匹配 \r 结尾导致 SS-1/2/3/7 失败。parser 入口已剥尾部 \r 双保险，
+# 此处钉死行尾让检出结果跨平台一致。
+* text=auto eol=lf
+
+# 二进制/图形文件不转换
+*.png binary
+*.jpg binary
+*.gif binary
+*.ico binary
+
+# 锁文件不做行尾处理
+pnpm-lock.yaml text eol=lf
