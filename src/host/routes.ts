@@ -493,8 +493,23 @@ export function dispatchRoute(req: IncomingMessage, res: ServerResponse, deps: R
     idStr = rest.slice('/tasks/'.length)
   }
   if (idStr !== null) {
-    taskId = parseInt(idStr, 10)
-    if (isNaN(taskId)) { notFound(versioned); return }
+    // issue #35：v1 详情路径段严格整数——parseInt 前缀截断会把 /v1/tasks/12abc
+    // 当 task 12、/v1/tasks/1.5 当 task 1 放行，消费者拿错任务却以为查的就是
+    // 自己传的 id（与 issue #4 在查询参数上立的「v1 严格、非法 400」原则相悖）。
+    // versioned 时路径段走 parseStrictInt（'taskId' 口径同参数校验），非法 →
+    // 400 {error}；旧路径维持宽松现状（双轨口径一致：与参数校验的
+    // v1 严格/旧宽松同一开关）。
+    if (versioned) {
+      try {
+        taskId = parseStrictInt(idStr, 'taskId')
+      } catch {
+        sendError(400, { error: 'invalid taskId' })
+        return
+      }
+    } else {
+      taskId = parseInt(idStr, 10)
+      if (isNaN(taskId)) { notFound(versioned); return }
+    }
     try {
       // issue #10（任务身份）：URL 里的 taskId 优先按**上游 id**解释（列表/
       // anomaly 点击链路都是上游 id）——先取该上游 id 的当前实例（task_id
