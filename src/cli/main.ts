@@ -203,11 +203,11 @@ interface JournalSnapshot {
 async function cmdTasksList(client: CliClientOptions, g: GlobalOpts, parsed: ParsedArgs): Promise<unknown> {
   const limit = requireInt(parsed.options, 'limit', { min: 1, max: 1000 }) ?? 100
   const offset = requireInt(parsed.options, 'offset', { min: 0 }) ?? 0
-  // 审查修复（finding 3）：枚举与服务端 /v1/tasks 实际一致（running/completed）。
-  // 服务端 V1_STATUS_VALUES 只允许这两个值，--status stale 必然 400；此前
-  // CLI 放行原样转发，按文档操作的 Agent 会反复撞 400。现在客户端直接
-  // usage 错（exit 2），capabilities/agent-ops.md §4/§8 同步改口径。
-  const status = requireEnum(parsed.options, 'status', ['running', 'completed'])
+  // 审查修复（finding 3）→ issue #33：枚举与服务端 /v1/tasks 实际一致
+  // （running/completed/stale）。issue #33 把服务端 V1_STATUS_VALUES 补齐
+  // 'stale'（对齐《06》），CLI 同步放开——此前 CLI 客户端拦截 --status stale
+  // 是因为服务端必 400；服务端扩展后继续拦会造成新的契约不一致。
+  const status = requireEnum(parsed.options, 'status', ['running', 'completed', 'stale'])
   const timeBy = requireEnum(parsed.options, 'time-by', ['start', 'end'])
   const dayStart = requireTs(parsed.options, 'from')
   const dayEnd = requireTs(parsed.options, 'to')
@@ -295,7 +295,7 @@ export function buildCapabilities(): unknown {
         args: [
           { name: '--limit', type: 'int', default: 100, max: 1000 },
           { name: '--offset', type: 'int', default: 0 },
-          { name: '--status', type: 'enum', values: ['running', 'completed'] },
+          { name: '--status', type: 'enum', values: ['running', 'completed', 'stale'] },
           { name: '--time-by', type: 'enum', values: ['start', 'end'], default: 'start' },
           { name: '--from', type: 'int(ms)', desc: '窗口起点（Unix 毫秒，含）' },
           { name: '--to', type: 'int(ms)', desc: '窗口终点（Unix 毫秒，不含）' },
@@ -386,7 +386,7 @@ export function buildCapabilities(): unknown {
     knownLimits: [
       'SSE 订阅（/v1/events）、批量导出、修改 Ollama 配置/模型/服务重启不在本 CLI 范围。',
       '只读命令只用允许的 GET；不触发任务或推理、不写任何路由。',
-      '服务端 /v1/tasks 的 status 过滤当前仅支持 running/completed；stale 任务状态在列表响应里可见（status 字段），但不能作为 --status 过滤值（服务端枚举未扩展，CLI 会在客户端拦下并报参数错）。',
+      'status 过滤支持 running/completed/stale 三值（issue #33 对齐《06》与服务端枚举）；stale=超时兜底标记的中断任务（终态，不进统计）。',
       'stats 无时间窗参数（统计窗=保留期）；by-endpoint/slow 支持 --from/--to（end_ts 窗口）。',
       '任务详情默认剔除 raw 与 HTTP 来源字段；--show-raw/--show-http 显式开启（受授权诊断）。',
       '目标实例部署版本经 /v1/version 获取；老宿主无此路由时显式报 unknown，不用客户端版本冒充。',

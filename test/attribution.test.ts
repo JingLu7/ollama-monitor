@@ -8,7 +8,7 @@
 // HOME 隔离防空 .bak 污染（03-task 执行日志惯例）；不真启动 journalctl。
 // 时间注入：事件行时间戳用固定基准 T0（今天 10 点）+ 偏移；脏行/加载路径
 // 用真实过去（T0 可能在未来，03-task 执行日志惯例）。
-import { describe, it, expect, beforeAll, afterAll } from 'vitest'
+import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -589,5 +589,59 @@ describe('HA-7 歧义保留未归属', () => {
     feed(s, ginLine(T0 + 13 * 1000 + 500, 200, '5.00s', '192.168.10.239', 'POST', '/api/chat'))
     expect(s.tasks.get(711)!.httpSeconds).toBe(5)
     expect(s.httpCandidates.size).toBe(0)
+  })
+})
+
+// ---- issue #34：ts=null 行 raw 路径显式跳过（与 recordAnomalies 同口径）----
+// 根因：task_raw.ts 列 ts NOT NULL，journal 时间戳解析失败的行（degraded 态）
+// event.ts=null 仍会走到 insertRawLine → NOT NULL 约束抛错被 fire-and-forget
+// 吞掉，原始行无声丢失；recordAnomalies 有 `event.ts===null return` 守卫，
+// raw 路径此前没有。修复：raw 落库前显式跳过 + 记日志，不依赖约束抛错。
+
+describe('issue-34 ts=null 行 raw 路径显式跳过', () => {
+  it('畸形时间戳行：raw 不落库、不依赖约束抛错、记日志，任务状态机不受影响', () => {
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const s = fresh('i34-null.sqlite')
+    try {
+      // 无任务时间戳的 task-start 行（defects.log 首行形态）：journal 时间
+      // 解析失败 → event.ts=null。修复前：insertRawLine NOT NULL 抛错被吞，
+      // 原始行无声丢失；修复后：显式跳过 + 记日志。
+      const weird = 'weird line ollama[4086349]: slot launch_slot_: id  0 | task 999 | processing task, is_child = 0'
+      expect(() => feed(s, weird)).not.toThrow()
+      // 任务对象仍被创建（状态机不受影响——issue 只修 raw 落库口径）。
+      const task = s.tasks.get(999)
+      expect(task).toBeDefined()
+      expect(task!.status).toBe('running')
+      // raw 不落库：task_raw 无 task 999 的行。
+      expect(getRawLines(s.db, 999).length).toBe(0)
+      // 拒写有日志痕迹（不静默）。
+      expect(errSpy.mock.calls.some(c => String(c[0]).includes('raw line skipped (ts=null)'))).toBe(true)
+    } finally {
+      errSpy.mockRestore()
+    }
+  })
+
+  it('同任务 ts=null 行被跳过、后续正常行照常落 raw（只跳坏行不丢好行）', () => {
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const s = fresh('i34-mixed.sqlite')
+    try {
+      // 正常 task-start（ts 可解析）建立任务。
+      feed(s, taskStartLine(801, T0))
+      // 畸形时间戳行（同任务 id，ts=null）→ 跳过。
+      const weird = 'weird line ollama[4086349]: slot launch_slot_: id  0 | task 801 | processing task, is_child = 0'
+      feed(s, weird)
+      // 正常 release 行（ts 可解析）→ 照常落 raw（结束证据不丢）。
+      feed(s, releaseLine(801, T0 + 5 * 1000))
+      const raw = getRawLines(s.db, 801)
+      // 正常行落库：task-start + release 两行；畸形行不在。
+      expect(raw.some(r => r.line.includes('release'))).toBe(true)
+      expect(raw.some(r => r.line.includes('processing task'))).toBe(true)
+      expect(raw.some(r => r.line.includes('weird line'))).toBe(false)
+      expect(raw.length).toBe(2)
+      // 任务状态不受畸形行影响：release 完成。
+      expect(s.tasks.get(801)!.status).toBe('completed')
+    } finally {
+      errSpy.mockRestore()
+    }
   })
 })

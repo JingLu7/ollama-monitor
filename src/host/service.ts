@@ -705,9 +705,18 @@ export class OllamaMonitor extends Service {
       const cur = this.tasks.get(this.currentTaskId)
       rawTaskId = cur !== undefined ? (cur.taskInstanceId ?? cur.taskId) : null
     }
+    // issue #34：ts=null 的行显式跳过 raw 落库（与 recordAnomalies 的
+    // `event.ts===null return` 守卫同口径）——task_raw.ts 列 NOT NULL，
+    // 此前靠约束抛错被下方 catch 吞掉，原始行无声丢失；改为不依赖约束
+    // 抛错，拒写时记日志（insertRawLine 内）。任务状态机/内存字段不受
+    // 影响（getOrCreateTask 对 eventTs=null 有回退，SSE 发布已有 ts 守卫）。
     if (rawTaskId !== null && !skipPersist) {
-      try { insertRawLine(this.db, rawTaskId, event.ts, line) } catch (error) {
-        console.error('ollama-monitor: insertRawLine failed:', error instanceof Error ? error.message : String(error))
+      if (event.ts === null) {
+        console.error('ollama-monitor: raw line skipped (ts=null):', line)
+      } else {
+        try { insertRawLine(this.db, rawTaskId, event.ts, line) } catch (error) {
+          console.error('ollama-monitor: insertRawLine failed:', error instanceof Error ? error.message : String(error))
+        }
       }
     }
 

@@ -584,13 +584,18 @@ describe('CLI-3 tasks list：分页/筛选/跨午夜/2 页/脱敏/只读', () =>
     } finally { await ts.close() }
   })
 
-  it('--status stale 客户端拦截（服务端枚举仅 running/completed，不发必 400 的请求；审查修复 finding 3）', async () => {
+  it('--status stale 放行（issue #33：服务端枚举扩展后客户端不再拦截，真实打服务端并返回 stale 行）', async () => {
     const ts = await startServer()
     try {
       const r = await runCli(['tasks', 'list', '--status', 'stale', '--json'], { OLLAMA_MONITOR_BASE_URL: ts.baseUrl })
-      expect(r.code).toBe(2)
-      expect(r.stderr).toContain('status')
-      expect(ts.requestLog).toHaveLength(0) // 客户端拦下，不打服务端（否则必 400）
+      expect(r.code).toBe(0)
+      const b = r.json as { tasks: { taskId: number; status: string }[]; total: number }
+      // 冻结 fixture：9005 是唯一 stale 行。
+      expect(b.tasks.map(t => t.taskId)).toEqual([9005])
+      expect(b.tasks.every(t => t.status === 'stale')).toBe(true)
+      expect(b.total).toBe(1)
+      expect(ts.requestLog).toHaveLength(1) // 真的发了请求（此前被客户端拦下不发）
+      expectReadOnly(ts.requestLog)
     } finally { await ts.close() }
   })
 
