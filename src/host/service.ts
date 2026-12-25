@@ -39,6 +39,7 @@ import { JournalFollower, type JournalSnapshot } from './journal.ts'
 import { GpuFollower, type GpuSample } from './gpu.ts'
 import { dispatchRoute } from './routes.ts'
 import { EventBus } from './events.ts'
+import { readPackageVersion } from '../pkg-version.ts'
 import type { MemoryTask, TaskEvent, TaskRecord, TaskRow, PendingSlotDecision } from '../types.ts'
 import './webserver.d.ts'
 
@@ -1255,6 +1256,10 @@ export class OllamaMonitor extends Service {
       // P2-5（16-task 执行书 A-1）：SSE 事件总线注入（/v1/events 路由）。
       // 函数引用语义同 journal/gpu——dispatchRoute 侧容忍缺省（501）。
       events: this.events,
+      // issue #29：目标实例版本（/v1/version 路由）。报**部署版本**
+      // （本包 package.json version，随构建产物走）——不是客户端 checkout
+      // 版本；读不到显式 unknown（《agent-ops》约束：无法得知必须标未知）。
+      version: () => ({ version: readPackageVersion(), commit: null }),
     })
   }
 

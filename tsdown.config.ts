@@ -14,8 +14,11 @@ import { defineConfig } from 'tsdown'
 // Host 端：cordis/schemastery 由宿主运行时提供，不打进产物（external）。
 // 三个入口对应三个垫片的 exports：index.js（主服务）、store.js、parser.js。
 // store/parser 各自打成独立 ESM 产物，垫片 re-export 它们。
+// 2026-12-25（issue #29）：加 cli 入口——src/cli/main.ts 打成单文件 lib/cli.js
+// （package.json bin 指它；零依赖、ESM/node）。shebang 由 tsdown 从源文件
+// 首行自动保留（DUPLICATE_SHEBANG 校验），不在 banner 里重复加。
 const host = {
-  entry: { host: 'src/host/service.ts', store: 'src/store-entry.ts', parser: 'src/parser.ts' },
+  entry: { host: 'src/host/service.ts', store: 'src/store-entry.ts', parser: 'src/parser.ts', cli: 'src/cli/main.ts' },
   outDir: 'lib',
   format: 'esm',
   platform: 'node',

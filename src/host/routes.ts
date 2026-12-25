@@ -114,6 +114,12 @@ export interface RouteDeps {
    * 分发调用方不注入；生产路径 service.ts 恒注入）。
    */
   events?: EventBus
+  /**
+   * issue #29：目标实例标识（/v1/version 路由）。可缺省——缺省时该路由
+   * version/commit 报 unknown（老客户端兼容；生产路径 service.ts 恒注入）。
+   * 语义：**部署版本**，不是客户端 checkout 版本（《agent-ops》约束）。
+   */
+  version?: () => { version: string; commit: string | null }
 }
 
 /**
@@ -462,6 +468,18 @@ export function dispatchRoute(req: IncomingMessage, res: ServerResponse, deps: R
       return
     }
     handleEventsRoute(req, res, bus)
+    return
+  }
+
+  // issue #29（Agent 化运维试点）：GET /v1/version —— 目标实例版本与观测
+  // 信息。挂 v1 体系（新接口一律挂 v1），旧路径不开。CLI 的 status 命令
+  // 靠它区分「客户端版本」与「目标实例部署版本」（无法得知必须显式标
+  // unknown，不能用客户端 checkout 冒充部署版本——《agent-ops》约束）。
+  // deps.version 缺省（老宿主/纯分发调用方）→ version/commit 报 unknown。
+  if (rest === '/version') {
+    if (!versioned) { notFound(versioned); return }
+    const info = typeof deps.version === 'function' ? deps.version() : { version: 'unknown', commit: null }
+    send({ ...info, timestamp: Date.now() })
     return
   }
 
