@@ -8,8 +8,9 @@
  * schema v3 迁移、幂等 ALTER 全部原样；只加类型标注（入参 DatabaseSync、
  * 出参按 types.ts 行类型）。computeStats/dayStartOf/emptyStats/accumulate
  * 四函数拆去 src/stats.ts（模块边界 3：SQL 集中，store.ts 不再含统计逻辑）。
- * 不建 schema v3（03-task 已建，只搬）；不修 upsertTask COALESCE；不修
- * insertRawLine ts=null 丢失（固化现状）。
+ * 不建 schema v3（03-task 已建，只搬）；不修 upsertTask COALESCE。
+ * issue #34：insertRawLine 由「ts=null 依赖 NOT NULL 约束抛错被吞」改为
+ * 「显式拒写 + 记日志」（见该函数注释）。
  */
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite'
 import { mkdirSync, readdirSync, readFileSync } from 'node:fs'
@@ -586,8 +587,22 @@ export function upsertTask(
   )
 }
 
-/** Insert a raw log line for a task. */
+/**
+ * Insert a raw log line for a task.
+ *
+ * issue #34：ts=null 显式拒写并记日志，不依赖 task_raw.ts 的 NOT NULL
+ * 约束抛错（journal 时间戳解析失败行 event.ts=null，原行为约束抛错被
+ * fire-and-forget 吞掉 → 原始行无声丢失）。口径与 service.recordAnomalies
+ * 的 `event.ts===null return` 守卫一致：无时间戳的行无法参与按 ts 的排序/
+ * 保留期清理（deleteOldRaw），拒写是诚实丢弃。签名保留 ts: number | null
+ * 不收紧：拒写分支要在运行时判 null，收紧会让调用方守卫编译期强制、拒写
+ * 分支变死代码。
+ */
 export function insertRawLine(db: DatabaseSync, taskId: number, ts: number | null, line: string): void {
+  if (ts === null) {
+    console.error('ollama-monitor: insertRawLine skipped (ts=null, raw line dropped):', line)
+    return
+  }
   db.prepare('INSERT INTO task_raw (task_id, ts, line) VALUES (?, ?, ?)').run(taskId, ts, line)
 }
 

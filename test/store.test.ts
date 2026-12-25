@@ -3,7 +3,7 @@
 // 临时文件（测试数据卫生：禁碰 ~/.dsh/storages/ 生产库）。HOME 隔离手法沿用
 // 03-task state-machine.test.js（migrateFromBak 读 $HOME/.dsh/storages/ 会污染
 // 测试库，测试前 HOME 指空目录）。
-import { describe, it, expect, beforeAll, afterAll } from 'vitest'
+import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest'
 import { mkdtempSync, rmSync, mkdirSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -671,5 +671,31 @@ describe('issue-2 deleteOldTasks 参数上限', () => {
     expect(getTask(db, 3)).not.toBeNull() // end_ts=base+150_000 未过期
     expect(getTask(db, 4)).not.toBeNull() // running 永不清
     db.close()
+  })
+})
+
+// ===== issue #34：insertRawLine ts=null 显式拒写（不再靠 NOT NULL 约束抛错被吞）=====
+describe('issue-34 insertRawLine ts=null 显式拒写', () => {
+  const rawCount = (db: DatabaseSync): number => (db.prepare('SELECT COUNT(*) AS n FROM task_raw').get() as { n: number }).n
+
+  it('ts=null → 拒写不抛错、记日志、库无行；正常 ts 不受影响', () => {
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const db = freshDb('i34-null.sqlite')
+    try {
+      // ts=null：显式拒写（不依赖 task_raw.ts NOT NULL 约束抛错），记日志，
+      // 不抛错（此前约束抛错被 fire-and-forget catch 吞掉、原始行无声丢失）。
+      expect(() => insertRawLine(db, 1, null, 'weird ts line')).not.toThrow()
+      expect(rawCount(db)).toBe(0)
+      const skipLog = errSpy.mock.calls.find(c => String(c[0]).includes('insertRawLine skipped'))
+      expect(skipLog).toBeDefined()
+      expect(String(skipLog?.[1] ?? '')).toContain('weird ts line')
+      // 正常 ts 不受影响：照常落库、可读回。
+      insertRawLine(db, 1, 12345, 'good line')
+      expect(rawCount(db)).toBe(1)
+      expect(getRawLines(db, 1)).toEqual([{ ts: 12345, line: 'good line' }])
+    } finally {
+      errSpy.mockRestore()
+      db.close()
+    }
   })
 })
