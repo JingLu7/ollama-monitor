@@ -14,9 +14,10 @@ import { handleEventsRoute, type EventBus } from './events.ts'
 
 // P0-6 (05-task 执行书 A-3): v1 列表 limit 上限（《06》通用约定）。
 const V1_LIMIT_MAX = 1000
-// P0-6 (05-task 执行书 A-3): v1 status 过滤参数枚举（P0-2 落地 stale 后随《06》
-// 枚举扩展，本任务不处理）。
-const V1_STATUS_VALUES = new Set(['running', 'completed'])
+// P0-6 (05-task 执行书 A-3): v1 status 过滤参数枚举。issue #33：《06》status
+// 枚举为 running/completed/stale（P0-2 已落地 stale），补齐 'stale'——此前
+// ?status=stale 被 400 拒绝，v1 比旧路径（宽松放行）还严，契约不一致。
+const V1_STATUS_VALUES = new Set(['running', 'completed', 'stale'])
 // P1-5 (11-task 《06》四.2): anomalies type 枚举（三类，单值过滤；多值留二期）。
 const V1_ANOMALY_TYPES = new Set(['truncated', 'swa-reprocess', 'http-5xx'])
 // P1-4 (10-task 《06》二): slow 榜 limit 默认/上限（执行书 A-4：默认 20、上限
@@ -540,8 +541,9 @@ export function dispatchRoute(req: IncomingMessage, res: ServerResponse, deps: R
  * parseInt 前缀截断放行）；> 1000 → clamp（《06》上限）；offset 同 limit 口径
  * （负数 → 400，超上限不 clamp——超大 offset 自然空集，无资源风险）；
  * dayStart/dayEnd 传了但非严格整数 → 400（空串同样 400：URLSearchParams 的
- * `dayStart=` 返回 ''，缺省才是 null）；status 非 running/completed → 400
- * （枚举随路线图扩展）；timeBy 非 start/end → 400（issue #5，v1 严格）。
+ * `dayStart=` 返回 ''，缺省才是 null）；status 非 running/completed/stale →
+ * 400（issue #33：枚举对齐《06》；未来路线图新增再同步扩展）；timeBy 非
+ * start/end → 400（issue #5，v1 严格）。
  * 返回 { error } 形式的 400 由调用方处理；本函数抛 Error（message 即 {error} 文案）。
  */
 export function parseListParams(searchParams: URLSearchParams, versioned: boolean): { limit: number; offset: number; dayStart: number | null; dayEnd: number | null; status: string | null; timeBy: 'start' | 'end' } {
