@@ -4,10 +4,11 @@ Ollama 监控面板：解析 ollama 服务端日志/接口，展示推理任务�
 
 ## 结构
 
-- `src/`：TypeScript 源码（host 采集 / parser 解析 / store 存储 / client 前端），tsdown 构建到 `lib/`
+- `src/`：TypeScript 源码（host 采集 / parser 解析 / store 存储 / client 前端 / cli 只读 CLI），tsdown 构建到 `lib/`
 - `index.js`、`parser.js`、`store.js`：DSH bundle 入口垫片（薄层，转发到 lib/ 产物）
+- `src/cli/`：只读观测 CLI（issue #29）——现有 API 的薄客户端，`package.json` bin 指 `lib/cli.js`；用法见 `docs/agent-ops.md`
 - `test/`：vitest 测试（`pnpm test`）
-- `docs/spec/`：规格文档；`docs/suggestion/`：历史任务的意见书/执行书记录
+- `docs/spec/`：规格文档；`docs/suggestion/`：历史任务的意见书/执行书记录；`docs/agent-ops.md`：Agent 运维手册（CLI）
 - `ops/`：交付流水线配置（delivery.json、审查脚本）
 
 ## 命令

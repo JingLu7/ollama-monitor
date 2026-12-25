@@ -9,6 +9,7 @@ DSH（DeepSeek Harness）客户端插件：在 DSH 侧边栏里实时监控本�
 | 文档 | 内容 |
 |---|---|
 | [docs/DETAIL.md](docs/DETAIL.md) | 功能速览：架构、UI、任务字段、配置、限制 |
+| [docs/agent-ops.md](docs/agent-ops.md) | Agent 运维手册：只读 CLI（安装/连接/命令/输出约定/诊断路径/已知限制） |
 | [docs/spec/01-说明书.md](docs/spec/01-说明书.md) | 完整说明书：定位、能力边界、数据来源与原理、验收口径 |
 | [docs/spec/02-设计书.md](docs/spec/02-设计书.md) | 设计书：职责分离、数据流、解析规则 |
 | [docs/spec/03-部署与安装.md](docs/spec/03-部署与安装.md) | 部署与安装：环境要求、构建、pnpm link、配置项、验证、故障排查 |
@@ -37,6 +38,19 @@ Host 注册 `/api/ollama-monitor` 前缀路由，新接口一律挂 `/v1/`（旧
 - `GET /api/ollama-monitor/ps` — 当前驻留快照（host 代理 ollama `GET /api/ps`，只读；面板每 2 秒轮询）
 
 字段定义与参数约定见[数据接口规格](docs/spec/06-数据接口规格.md)。
+
+## 只读 CLI（Agent 运维）
+
+面向 Agent 的只读观测 CLI（issue #29）：独立安装、不要求 clone 源码/登录远端/理解内部实现，凭命令输出即可完成远程诊断与提 Issue。全部命令只发 GET（只读），stdout 仅 JSON、诊断走 stderr。
+
+```bash
+node lib/cli.js status --json                    # 监控整体状态（三态区分）
+node lib/cli.js tasks list --status completed --json
+node lib/cli.js models resident --json           # 当前模型驻留
+node lib/cli.js capabilities --json              # 能力清单
+```
+
+命令面、连接配置（`--base-url`/profile/环境变量）、输出约定、退出码、状态字段单位与已知限制见 [docs/agent-ops.md](docs/agent-ops.md)。
 
 ## 开发与测试
 

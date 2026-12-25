@@ -12,6 +12,9 @@
     "./locale/*.json": "./locale/*.json",
     "./icon": "./icon.svg"
   },
+  "bin": {
+    "ollama-monitor": "./lib/cli.js"
+  },
   "scripts": {
     "build": "tsdown",
     "test": "vitest run",
@@ -29,6 +32,7 @@
     "locale/*.json",
     "docs/DETAIL.md",
     "docs/spec/",
+    "docs/agent-ops.md",
     "icon.svg"
   ],
   "dependencies": {
