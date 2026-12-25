@@ -15,7 +15,8 @@
  *   error 事件或 write 回调报错时 destroy + 移除（Node 官方文档坐实，
  *   深度研究书 §三）。落后消费者靠环形缓冲 + Last-Event-ID 重连补上。
  * - 心跳：全局一个 setInterval 15 秒遍历写 `: keepalive\n\n`（规格写死
- *   不做配置；测试用 heartbeatMs 注入快进，不真等 15 秒）。
+ *   不做配置；测试用 heartbeatMs 注入快进，不真等 15 秒）。最后一个连接
+ *   断开即停（#36：不让定时器无连接空转），下次接入再拉起；dispose 也清。
  */
 import type { IncomingMessage, ServerResponse } from 'node:http'
 
@@ -74,6 +75,11 @@ export class EventBus {
     return this.nextId - 1
   }
 
+  /** 心跳定时器是否在跑（测试/诊断用；#36：无连接时应为 false）。 */
+  get heartbeatActive(): boolean {
+    return this.heartbeatTimer !== null
+  }
+
   /**
    * 发布一条事件：分配 id → 入缓冲（双淘汰）→ 广播。processLine 热路径
    * 只多做这一次「入队 + 通知」，与连接数解耦（执行书 A-2）。
@@ -122,9 +128,9 @@ export class EventBus {
     }
     for (const e of replay) this.writeFrame(res, e)
     this.connections.add(res)
-    res.on('close', () => { this.connections.delete(res) })
-    res.on('error', () => { this.connections.delete(res); res.destroy() })
-    // 首个连接到达才起心跳定时器（全局一个；dispose/无连接时清）。
+    res.on('close', () => { this.removeConnection(res) })
+    res.on('error', () => { this.removeConnection(res); res.destroy() })
+    // 首个连接到达才起心跳定时器（全局一个；dispose/最后一个连接离开时清，#36）。
     this.ensureHeartbeat()
   }
 
@@ -135,13 +141,20 @@ export class EventBus {
       try { res.destroy() } catch { /* 已断开的连接忽略 */ }
     }
     this.connections.clear()
-    if (this.heartbeatTimer !== null) {
-      clearInterval(this.heartbeatTimer)
-      this.heartbeatTimer = null
-    }
+    this.stopHeartbeat()
   }
 
   // ===== 内部 =====
+
+  /**
+   * 移除连接并在集合清空时停心跳定时器（#36）。close/error/broadcast 写失败
+   * 三条移除路径统一走这里：最后一个客户端断开后定时器不再整插件生命周期
+   * 空转；下次 addConnection 经 ensureHeartbeat 再拉起。
+   */
+  private removeConnection(res: ServerResponse): void {
+    this.connections.delete(res)
+    if (this.connections.size === 0) this.stopHeartbeat()
+  }
 
   private ensureHeartbeat(): void {
     if (this.disposed || this.heartbeatTimer !== null) return
@@ -150,6 +163,13 @@ export class EventBus {
         try { res.write(': keepalive\n\n') } catch { /* 连接已坏：close/error 事件负责移除 */ }
       }
     }, this.heartbeatMs)
+  }
+
+  private stopHeartbeat(): void {
+    if (this.heartbeatTimer !== null) {
+      clearInterval(this.heartbeatTimer)
+      this.heartbeatTimer = null
+    }
   }
 
   private broadcast(e: SseEvent): void {
@@ -162,7 +182,7 @@ export class EventBus {
         const ok = res.write(frame)
         if (!ok) { /* 背压：不拆连接，落后消费者靠重连 + Last-Event-ID 补上 */ }
       } catch {
-        this.connections.delete(res)
+        this.removeConnection(res)
         try { res.destroy() } catch { /* ignore */ }
       }
     }

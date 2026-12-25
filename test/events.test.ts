@@ -380,6 +380,69 @@ describe('P2-5 SSE：路由与事件（IT-8）', () => {
     }
   })
 
+  it('#36 心跳生命周期：最后一个连接断开即停定时器，重连再拉起；仍连着不空停', async () => {
+    const bus = new EventBus({ heartbeatMs: 30 })
+    try {
+      // —— 纯 fakeRes 单元路径：close 事件驱动 ——
+      const resA = fakeRes()
+      bus.addConnection({ headers: {} } as unknown as IncomingMessage, resA as unknown as ServerResponse)
+      expect(bus.connectionCount).toBe(1)
+      expect(bus.heartbeatActive).toBe(true)
+      // 第二个连接接入：心跳仍在（不因重入重复起定时器——heartbeatTimer 单值即证）。
+      const resB = fakeRes()
+      bus.addConnection({ headers: {} } as unknown as IncomingMessage, resB as unknown as ServerResponse)
+      expect(bus.connectionCount).toBe(2)
+      expect(bus.heartbeatActive).toBe(true)
+      // resA close：集合还有 resB → 心跳不停。
+      resA.emit('close')
+      expect(bus.connectionCount).toBe(1)
+      expect(bus.heartbeatActive).toBe(true)
+      // resB close：集合清空 → 定时器停（#36 修法核心）。
+      resB.emit('close')
+      expect(bus.connectionCount).toBe(0)
+      expect(bus.heartbeatActive).toBe(false)
+      // 重连：ensureHeartbeat 再拉起，且心跳真的恢复写（等 >1 个心跳周期）。
+      const resC = fakeRes()
+      bus.addConnection({ headers: {} } as unknown as IncomingMessage, resC as unknown as ServerResponse)
+      expect(bus.heartbeatActive).toBe(true)
+      await new Promise(r => setTimeout(r, 100))
+      expect(resC.writes.some(w => w.includes('keepalive'))).toBe(true)
+      // error 路径同样移除并停：清掉 resC。
+      resC.emit('error')
+      expect(bus.connectionCount).toBe(0)
+      expect(bus.heartbeatActive).toBe(false)
+
+      // —— 真实 http.Server 端到端：断开后客户端不再收到 keepalive ——
+      const { svc, root } = freshMonitor('hb-stop')
+      const server = createServer((req, res) => dispatchRoute(req, res, {
+        db: svc.db, busy: svc.busy, retentionMs: svc.retentionMs,
+        rowToTask: (row) => svc.rowToTask(row), events: bus,
+      }))
+      server.listen(0, '127.0.0.1')
+      await once(server, 'listening')
+      const port = (server.address() as { port: number }).port
+      try {
+        const { res } = await sseGet(port, '/api/ollama-monitor/v1/events')
+        expect(bus.connectionCount).toBe(1)
+        expect(bus.heartbeatActive).toBe(true)
+        res.destroy()
+        await new Promise(r => setTimeout(r, 100))
+        expect(bus.connectionCount).toBe(0)
+        // 断开后定时器已停：等 >3 个心跳周期，heartbeatActive 仍为 false
+        //（若定时器泄漏，removeConnection 也不会再清——此处断的是状态）。
+        await new Promise(r => setTimeout(r, 100))
+        expect(bus.heartbeatActive).toBe(false)
+      } finally {
+        try { server.close() } catch { /* ignore */ }
+        try { svc.events.dispose() } catch { /* ignore */ }
+        try { svc.disposed = true } catch { /* ignore */ }
+        try { root.fiber.dispose() } catch { /* ignore */ }
+      }
+    } finally {
+      bus.dispose()
+    }
+  })
+
   it('⑦ 背压：write()===false 不拆连接；掉队重连带 Last-Event-ID 补上', async () => {
     const bus = new EventBus({ heartbeatMs: 60_000 })
     try {
@@ -452,12 +515,13 @@ describe('P2-5 SSE：路由与事件（IT-8）', () => {
   })
 })
 
-/** 假 ServerResponse：write 可注入返回值；记录写入；支持 close/error 事件。 */
+/** 假 ServerResponse：write 可注入返回值；记录写入；支持 close/error 事件触发。 */
 function fakeRes(writeImpl?: () => boolean): {
   write: (chunk: string) => boolean
   destroy: () => void
   destroyed: boolean
   on: (ev: string, cb: () => void) => void
+  emit: (ev: string) => void
   writes: string[]
 } {
   const listeners = new Map<string, (() => void)[]>()
@@ -474,6 +538,10 @@ function fakeRes(writeImpl?: () => boolean): {
       const list = listeners.get(ev) ?? []
       list.push(cb)
       listeners.set(ev, list)
+    },
+    /** 触发已注册监听器（close/error 路径测试用，#36）。 */
+    emit(ev: string) {
+      for (const cb of listeners.get(ev) ?? []) cb()
     },
   }
   return res
