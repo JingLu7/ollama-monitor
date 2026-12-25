@@ -43,7 +43,7 @@ node src/cli/main.ts --help
 | 命令 | 作用 | 关键参数 |
 |---|---|---|
 | `status` | 监控整体状态：busy、journal 快照、三态区分、观测时间、客户端/服务端版本 | — |
-| `tasks list` | 任务列表（分页/筛选） | `--limit`(≤1000) `--offset` `--status running\|completed` `--time-by start\|end` `--from` `--to`（Unix 毫秒） |
+| `tasks list` | 任务列表（分页/筛选） | `--limit`(≤1000) `--offset` `--status running\|completed\|stale` `--time-by start\|end` `--from` `--to`（Unix 毫秒） |
 | `tasks get <id>` | 单任务详情（默认脱敏 raw/HTTP 来源） | `--show-raw` `--show-http` |
 | `stats` | 今日统计 + 按天聚合 + bySlot | —（无时间窗参数，统计窗=保留期） |
 | `stats by-endpoint` | 按端点统计 | `--from` `--to`（end_ts 窗口） |
@@ -101,7 +101,7 @@ node src/cli/main.ts --help
 
 - SSE 订阅、批量导出、写操作（改配置/模型/重启）不在范围。
 - `stats` 无时间窗参数（统计窗=保留期：任务明细默认 30 天、原始日志默认 7 天）；`by-endpoint`/`slow` 支持 `--from`/`--to`。
-- 服务端 `/v1/tasks` 的 `status` 过滤当前仅支持 `running`/`completed`；`stale` 过滤待服务端枚举扩展，CLI 在客户端直接拦截（`--status stale` 报参数错 exit 2，不发请求）。stale 任务状态在列表响应的 `status` 字段可见。
+- `status` 过滤支持 `running`/`completed`/`stale` 三值（issue #33 对齐《06》与服务端枚举）；`stale`=超时兜底标记的中断任务（终态，不进统计，`timeBy=end` 窗口会命中）。
 - 任务详情的 raw 原始日志与 HTTP 来源字段默认剔除（受授权诊断用 `--show-raw`/`--show-http`）；异常 `detail` 里的 `ip=` 段默认剔除。
 - 目标实例部署版本经 `/v1/version` 获取；老宿主无此路由时显式 `unknown`。
 - API 无鉴权、CORS `*`，仅限局域网信任环境；CLI 不处理任何凭据。

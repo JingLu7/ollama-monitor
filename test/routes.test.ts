@@ -54,8 +54,9 @@ function freshMonitor(dbName: string): OllamaMonitor {
   return svc
 }
 
-// 冻结数据集：3 个任务（start_ts = 真实过去 3~10 分钟，避免 startupReconcile
+// 冻结数据集：4 个任务（start_ts = 真实过去 3~10 分钟，避免 startupReconcile
 // 置 stale——脏行时间用真实过去是 03-task 执行日志的构造修正惯例）。
+// 104 为 stale 锚点（issue #33：?status=stale 过滤的回归数据）。
 const NOW0 = Date.now()
 const T1 = NOW0 - 3 * 60 * 1000
 const T2 = NOW0 - 5 * 60 * 1000
@@ -65,6 +66,7 @@ function seed(m: OllamaMonitor): void {
   upsertTask(m.db, { taskId: 101, startTs: T1, endTs: null, status: 'running', createdTs: T1, lastEventTs: T1 })
   upsertTask(m.db, { taskId: 102, startTs: T2, endTs: T2 + 60000, status: 'completed', createdTs: T2, lastEventTs: T2 + 60000 })
   upsertTask(m.db, { taskId: 103, startTs: T3, endTs: T3 + 60000, status: 'completed', createdTs: T3, lastEventTs: T3 + 60000 })
+  upsertTask(m.db, { taskId: 104, startTs: T3, endTs: T3 + 60000, status: 'stale', createdTs: T3, lastEventTs: T3 + 60000 })
 }
 
 // ---- HTTP 打点 ----
@@ -171,7 +173,7 @@ describe('RT-1 旧路径回归', () => {
     expect(shapeOf(withoutKeys(b1, ['timestamp']))).toEqual(shapeOf(withoutKeys(b2, ['timestamp'])))
     // 内容一致（冻结数据集，两次请求间无写入）。
     expect(b1.tasks).toEqual(b2.tasks)
-    expect(b1.tasks.map(t => t.taskId)).toEqual([101, 102, 103]) // start_ts DESC
+    expect(b1.tasks.map(t => t.taskId)).toEqual([101, 102, 104, 103]) // start_ts DESC，同刻按 task_id DESC
     // 旧路径列表无 total（拍板②：total 只在 v1）。
     expect('total' in b1).toBe(false)
     // createdAt 为预期内新增字段（A-6，新旧都补）。
@@ -219,8 +221,8 @@ describe('RT-2 v1 列表 total', () => {
     const r = await req(PREFIX + '/v1/tasks')
     expect(r.status).toBe(200)
     const body = r.body as { total: number; tasks: { taskId: number }[] }
-    expect(body.total).toBe(3)
-    expect(body.tasks.length).toBe(3)
+    expect(body.total).toBe(4)
+    expect(body.tasks.length).toBe(4)
     // 与旧路径任务集一致（同 WHERE）。
     const old = await req(PREFIX + '/tasks')
     expect(body.tasks.map(t => t.taskId).sort()).toEqual((old.body as { tasks: { taskId: number }[] }).tasks.map(t => t.taskId).sort())
@@ -284,8 +286,8 @@ describe('RT-4 v1 参数校验', () => {
     // > 1000 → clamp 到 1000（《06》上限），正常返回。
     const big = await req(PREFIX + '/v1/tasks?limit=99999')
     expect(big.status).toBe(200)
-    expect((big.body as { tasks: unknown[] }).tasks.length).toBe(3)
-    expect((big.body as { total: number }).total).toBe(3)
+    expect((big.body as { tasks: unknown[] }).tasks.length).toBe(4)
+    expect((big.body as { total: number }).total).toBe(4)
     const ds = await req(PREFIX + '/v1/tasks?dayStart=abc')
     expect(ds.status).toBe(400)
     expect(ds.body).toEqual({ error: 'invalid dayStart' })
@@ -297,6 +299,13 @@ describe('RT-4 v1 参数校验', () => {
     const st = await req(PREFIX + '/v1/tasks?status=bogus')
     expect(st.status).toBe(400)
     expect(st.body).toEqual({ error: 'invalid status' })
+    // issue #33：status=stale 合法（《06》枚举 running/completed/stale），
+    // 返回 200 且只命中 stale 行——此前被 400 拒绝，v1 比旧路径还严。
+    const stale = await req(PREFIX + '/v1/tasks?status=stale')
+    expect(stale.status).toBe(200)
+    expect((stale.body as { tasks: { taskId: number; status: string }[] }).tasks.map(t => t.taskId)).toEqual([104])
+    expect((stale.body as { tasks: { status: string }[] }).tasks.every(t => t.status === 'stale')).toBe(true)
+    expect((stale.body as { total: number }).total).toBe(1)
     // 合法参数正常（completed 共 2 条，offset=0 全取）。
     const ok = await req(PREFIX + '/v1/tasks?limit=2&offset=0&status=completed')
     expect(ok.status).toBe(200)
@@ -313,7 +322,7 @@ describe('RT-5 旧路径参数宽松', () => {
     expect(r1.status).toBe(500) // 现状基线：NaN 进 SQL 抛 datatype mismatch
     const r2 = await req(PREFIX + '/tasks?limit=-5')
     expect(r2.status).toBe(200) // 现状基线：负 LIMIT 静默返回全表
-    expect((r2.body as { tasks: unknown[] }).tasks.length).toBe(3)
+    expect((r2.body as { tasks: unknown[] }).tasks.length).toBe(4)
   })
 })
 
@@ -449,7 +458,7 @@ describe('RT-9 v1 严格整数校验（issue #4）', () => {
     // 仅把非法值换成 0 即恢复正常）。
     const ok = await req(`${PREFIX}/v1/tasks?limit=100&offset=0&dayStart=${T3}&dayEnd=${NOW0}`)
     expect(ok.status).toBe(200)
-    expect((ok.body as { tasks: unknown[] }).tasks.length).toBe(3)
+    expect((ok.body as { tasks: unknown[] }).tasks.length).toBe(4)
   })
 
   it('/v1/tasks 直接调用：issue 复现参数不再静默截断', () => {
@@ -469,23 +478,23 @@ describe('RT-9 v1 严格整数校验（issue #4）', () => {
     const l1 = await req(`${PREFIX}/v1/tasks?limit=1&offset=0`)
     expect(l1.status).toBe(200)
     expect((l1.body as { tasks: unknown[] }).tasks.length).toBe(1)
-    // 缺省 limit=100/offset=0 → 全量 3 条。
+    // 缺省 limit=100/offset=0 → 全量 4 条。
     const def = await req(`${PREFIX}/v1/tasks`)
     expect(def.status).toBe(200)
-    expect((def.body as { tasks: unknown[] }).tasks.length).toBe(3)
+    expect((def.body as { tasks: unknown[] }).tasks.length).toBe(4)
     // limit=1001 → clamp 到 1000（合法超限截断规则保留），200 全量。
     const clamp = await req(`${PREFIX}/v1/tasks?limit=1001`)
     expect(clamp.status).toBe(200)
-    expect((clamp.body as { tasks: unknown[] }).tasks.length).toBe(3)
-    expect((clamp.body as { total: number }).total).toBe(3)
+    expect((clamp.body as { tasks: unknown[] }).tasks.length).toBe(4)
+    expect((clamp.body as { total: number }).total).toBe(4)
     // 合法时间戳（真实过去毫秒）正常过滤：dayStart=T2 命中 T2/T1 两条。
     const win = await req(`${PREFIX}/v1/tasks?dayStart=${T2}`)
     expect(win.status).toBe(200)
     expect((win.body as { tasks: { taskId: number }[] }).tasks.map(t => t.taskId).sort()).toEqual([101, 102])
-    // dayEnd 开区间：dayEnd=T2 排除 start_ts ≥ T2（101/102），只剩 103。
+    // dayEnd 开区间：dayEnd=T2 排除 start_ts ≥ T2（101/102），只剩 103/104。
     const open = await req(`${PREFIX}/v1/tasks?dayEnd=${T2}`)
     expect(open.status).toBe(200)
-    expect((open.body as { tasks: { taskId: number }[] }).tasks.map(t => t.taskId).sort()).toEqual([103])
+    expect((open.body as { tasks: { taskId: number }[] }).tasks.map(t => t.taskId).sort()).toEqual([103, 104])
     // 合法负数 offset 拒绝口径不变（-1 → 400，RT-4 既有断言的补强）。
     const neg = await req(`${PREFIX}/v1/tasks?offset=-1`)
     expect(neg.status).toBe(400)
