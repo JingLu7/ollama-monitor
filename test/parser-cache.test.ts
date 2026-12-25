@@ -249,6 +249,34 @@ describe('P2-3 store 聚合（peaks 降采样 / P95 排除 null / 配对率 / �
     db.close()
   })
 
+  // issue #31 回归：dayEnd 非 null 必须可用——旧实现把 `AND ts < ?` 拼在
+  // 派生表外层（外层无 ts 列）→ "no such column: ts" 抛错 → 路由 500，
+  // 规格声明的 `GET /v1/cache/peaks?dayStart=X&dayEnd=Y` 必失败。
+  it('queryCachePoolPeaks：dayEnd 非 null 不抛错，开区间过滤且窗口外峰值不参与取峰（issue #31 回归）', () => {
+    const db = openDatabase(join(dir, 'peaks-dayend.sqlite'))
+    // 桶起点按 (ts/3600000)*3600000 整点对齐（epoch 小时桶），dayStart 也
+    // 取整点，h0/h1/dayEnd 全部落在桶边界上，hourStart 可精确断言。
+    const dayStart = Math.floor((Date.now() - 7 * 86400_000) / 3600_000) * 3600_000
+    const h0 = dayStart + 3600_000
+    const h1 = dayStart + 2 * 3600_000
+    insertMetric(db, 'cache-pool', h0, { promptCount: 1, sizeMiB: 100.5, limitMiB: 8192 })
+    insertMetric(db, 'cache-pool', h1, { promptCount: 2, sizeMiB: 200.25, limitMiB: 8192 })
+    // 边界与窗口外数据：dayEnd 开区间（ts < dayEnd）——恰等于 dayEnd 的
+    // 行不算；dayEnd 之后的行即使 sizeMiB 更大也不能参与任何桶的取峰。
+    const dayEnd = dayStart + 5 * 3600_000
+    insertMetric(db, 'cache-pool', dayEnd, { promptCount: 9, sizeMiB: 999, limitMiB: 8192 })
+    insertMetric(db, 'cache-pool', dayEnd + 3600_000, { promptCount: 9, sizeMiB: 1000, limitMiB: 8192 })
+    // dayEnd 非 null 路径（旧实现此处抛 no such column: ts）。
+    const peaks = queryCachePoolPeaks(db, { dayStart, dayEnd })
+    expect(peaks.map(p => p.hourStart)).toEqual([h0, h1])
+    expect(peaks.map(p => p.sizeMiB)).toEqual([100.5, 200.25])
+    expect(peaks.every(p => p.peakTs < dayEnd)).toBe(true)
+    // dayEnd=null 对照：同一库全窗口应包含窗口外两行所在桶。
+    const all = queryCachePoolPeaks(db, { dayStart, dayEnd: null })
+    expect(all.length).toBe(4)
+    db.close()
+  })
+
   it('queryCacheSaveStats：P95 排除 saveMs=null、配对率、冷保存占比', () => {
     const db = openDatabase(join(dir, 'stats.sqlite'))
     const dayStart = Date.now() - 7 * 86400_000

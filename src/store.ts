@@ -890,8 +890,16 @@ export function queryCachePoolPeaks(
   db: DatabaseSync,
   { dayStart, dayEnd }: { dayStart: number; dayEnd: number | null },
 ): CachePoolPeak[] {
+  // 时间窗条件必须拼进**内层**子查询的 WHERE（issue #31）：外层派生表
+  // 只输出 hourStart/peakTs/promptCount/sizeMiB/limitMiB/rn，没有 ts 列，
+  // 拼在外面直接 "no such column: ts" → 路由 500。而且 dayEnd 若拼外层，
+  // 窗口分桶是在未过滤的原始行上做的——最后一个小时桶里 ts ≥ dayEnd 的
+  // 行仍会参与取峰，把窗口外的峰值带进来。所以 where 串与参数一并在
+  // 内层组装（与 queryCacheSaveStats 的 where 拼接同构）。
   // 桶内最大 sizeMiB 的行：ROW_NUMBER 窗口函数（Node 22/26 内置 SQLite
   // ≥3.25 支持）；并列按 ts DESC 取后一条。
+  const where = `metric = 'cache-pool' AND ts >= ?` + (dayEnd !== null ? ' AND ts < ?' : '')
+  const params: SQLInputValue[] = dayEnd !== null ? [dayStart, dayEnd] : [dayStart]
   let sql = `
     SELECT hourStart, peakTs, promptCount, sizeMiB, limitMiB FROM (
       SELECT
@@ -905,11 +913,9 @@ export function queryCachePoolPeaks(
           ORDER BY CAST(json_extract(value, '$.sizeMiB') AS REAL) DESC, ts DESC
         ) AS rn
       FROM metrics
-      WHERE metric = 'cache-pool' AND ts >= ?
+      WHERE ${where}
     ) WHERE rn = 1
   `
-  const params: SQLInputValue[] = [dayStart]
-  if (dayEnd !== null) { sql += ' AND ts < ?'; params.push(dayEnd) }
   // 外层再排序（窗口函数不保证输出顺序）。
   sql += ' ORDER BY hourStart ASC'
   return db.prepare(sql).all(...params) as CachePoolPeak[]
