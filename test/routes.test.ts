@@ -337,10 +337,49 @@ describe('RT-6 404 响应体', () => {
     const old = await req(PREFIX + '/task/999')
     expect(old.status).toBe(404)
     expect(old.text).toBe('')
-    // 详情 id 非整数：v1 也 404 带 body。
+    // 详情 id 非整数：v1 严格（issue #35）→ 400 带 {error}；旧路径维持宽松 404。
     const nan = await req(PREFIX + '/v1/tasks/abc')
-    expect(nan.status).toBe(404)
-    expect(nan.body).toEqual({ error: 'task not found' })
+    expect(nan.status).toBe(400)
+    expect(nan.body).toEqual({ error: 'invalid taskId' })
+    const oldNan = await req(PREFIX + '/task/abc')
+    expect(oldNan.status).toBe(404)
+    expect(oldNan.text).toBe('')
+  })
+})
+
+// ---- RT-6b v1 详情路径段严格整数（issue #35）----
+
+describe('RT-6b v1 详情路径段严格（issue #35）', () => {
+  it('前缀截断形态（12abc/1.5/1e3/空串/超安全整数）→ 400 {error: invalid taskId}；单复数同口径；旧路径维持宽松', async () => {
+    // 12abc：原 parseInt=12 返回 task 12，现严格拒绝。
+    const a = await req(PREFIX + '/v1/tasks/12abc')
+    expect(a.status).toBe(400)
+    expect(a.body).toEqual({ error: 'invalid taskId' })
+    // 1.5：原 parseInt=1 返回 task 1，现严格拒绝。
+    const b = await req(PREFIX + '/v1/tasks/1.5')
+    expect(b.status).toBe(400)
+    expect(b.body).toEqual({ error: 'invalid taskId' })
+    // 1e3：科学计数法同口径拒绝。
+    const c = await req(PREFIX + '/v1/tasks/1e3')
+    expect(c.status).toBe(400)
+    const d = await req(PREFIX + '/v1/tasks/')
+    expect(d.status).toBe(400)
+    // 超安全整数：静默漂移拒绝（parseStrictInt 的 isSafeInteger 口径）。
+    const e = await req(PREFIX + '/v1/tasks/99999999999999999999')
+    expect(e.status).toBe(400)
+    // 单数路径同口径。
+    const f = await req(PREFIX + '/v1/task/12abc')
+    expect(f.status).toBe(400)
+    expect(f.body).toEqual({ error: 'invalid taskId' })
+    // 合法整数路径仍正常（严格校验不吞合法请求）。
+    const ok = await req(PREFIX + '/v1/tasks/102')
+    expect(ok.status).toBe(200)
+    expect((ok.body as { task: { taskId: number } }).task.taskId).toBe(102)
+    // 旧路径维持宽松现状：/task/12abc 仍前缀截断命中 task 12 语义（无 task 12
+    // → 404 空 body，与改造前一致；不是 400）。
+    const lenient = await req(PREFIX + '/task/12abc')
+    expect(lenient.status).toBe(404)
+    expect(lenient.text).toBe('')
   })
 })
 
