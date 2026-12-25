@@ -120,16 +120,26 @@ function requireTs(options: Record<string, string | true>, key: string): number 
 // ---------------------------------------------------------------------------
 
 async function cmdStatus(client: CliClientOptions): Promise<unknown> {
-  // 两个快照并发拉取（都是 GET，无写副作用）；任一失败按错误码退出。
-  const [tasksRes, statsRes] = await Promise.all([
+  // 三个快照并发拉取（都是 GET，无写副作用）；任一失败按错误码退出。
+  // 审查修复（finding 2）：runningTasks 改用 status=running 服务端过滤的
+  // total（v1 total 是同 WHERE 全量计数，不受分页窗口影响）。原实现只拉
+  // limit=1（start_ts 最新 1 条）再前端 filter，较老的 running 任务被挤出
+  // 第一页时会误报 inference-idle。totalTasks 仍取无过滤请求的 total。
+  const [allRes, runningRes, statsRes] = await Promise.all([
     getJson(client, '/api/ollama-monitor/v1/tasks', { limit: 1 }),
+    getJson(client, '/api/ollama-monitor/v1/tasks', { limit: 1, status: 'running' }),
     getJson(client, '/api/ollama-monitor/v1/stats'),
   ])
-  const tasksBody = tasksRes.body as { tasks?: unknown[]; total?: number; busy?: boolean; timestamp?: number; journal?: JournalSnapshot }
+  const tasksBody = allRes.body as { tasks?: unknown[]; total?: number; busy?: boolean; timestamp?: number; journal?: JournalSnapshot }
+  const runningBody = runningRes.body as { tasks?: unknown[]; total?: number }
   const statsBody = statsRes.body as { today?: unknown; days?: unknown[]; bySlot?: unknown[]; busy?: boolean; timestamp?: number; journal?: JournalSnapshot }
   const journal = tasksBody.journal ?? statsBody.journal ?? null
   const busy = tasksBody.busy ?? statsBody.busy ?? null
-  const running = Array.isArray(tasksBody.tasks) ? tasksBody.tasks.filter(t => t !== null && typeof t === 'object' && (t as { status?: string }).status === 'running') : []
+  // runningTasks：优先取 status=running 过滤响应的 total（全量计数）；
+  // total 缺失（异常响应形态）时退回列表内过滤，不误报 0。
+  const runningTasks = typeof runningBody.total === 'number'
+    ? runningBody.total
+    : (Array.isArray(runningBody.tasks) ? runningBody.tasks.filter(t => t !== null && typeof t === 'object' && (t as { status?: string }).status === 'running').length : 0)
   // 三态区分（《agent-ops》status 语义）：
   // - journal.status !== 'following' → 监控掉线/降级（down/reconnecting/degraded）；
   // - busy=true 或有 running 任务 → 推理中；
@@ -137,7 +147,7 @@ async function cmdStatus(client: CliClientOptions): Promise<unknown> {
   let state: 'monitor-down' | 'monitor-degraded' | 'inference-busy' | 'inference-idle'
   if (journal !== null && (journal.status === 'down' || journal.status === 'reconnecting')) state = 'monitor-down'
   else if (journal !== null && journal.status === 'degraded') state = 'monitor-degraded'
-  else if (busy === true || running.length > 0) state = 'inference-busy'
+  else if (busy === true || runningTasks > 0) state = 'inference-busy'
   else state = 'inference-idle'
   return {
     // 目标实例标识：base-url 的安全别名（不含凭据——本 CLI 无凭据概念）。
@@ -149,7 +159,7 @@ async function cmdStatus(client: CliClientOptions): Promise<unknown> {
     state,
     busy,
     journal,
-    runningTasks: running.length,
+    runningTasks,
     totalTasks: tasksBody.total ?? null,
     timestamp: tasksBody.timestamp ?? statsBody.timestamp ?? null,
     stats: { today: (statsBody.today ?? null), days: Array.isArray(statsBody.days) ? statsBody.days.length : null },
@@ -193,7 +203,11 @@ interface JournalSnapshot {
 async function cmdTasksList(client: CliClientOptions, g: GlobalOpts, parsed: ParsedArgs): Promise<unknown> {
   const limit = requireInt(parsed.options, 'limit', { min: 1, max: 1000 }) ?? 100
   const offset = requireInt(parsed.options, 'offset', { min: 0 }) ?? 0
-  const status = requireEnum(parsed.options, 'status', ['running', 'completed', 'stale'])
+  // 审查修复（finding 3）：枚举与服务端 /v1/tasks 实际一致（running/completed）。
+  // 服务端 V1_STATUS_VALUES 只允许这两个值，--status stale 必然 400；此前
+  // CLI 放行原样转发，按文档操作的 Agent 会反复撞 400。现在客户端直接
+  // usage 错（exit 2），capabilities/agent-ops.md §4/§8 同步改口径。
+  const status = requireEnum(parsed.options, 'status', ['running', 'completed'])
   const timeBy = requireEnum(parsed.options, 'time-by', ['start', 'end'])
   const dayStart = requireTs(parsed.options, 'from')
   const dayEnd = requireTs(parsed.options, 'to')
@@ -281,7 +295,7 @@ export function buildCapabilities(): unknown {
         args: [
           { name: '--limit', type: 'int', default: 100, max: 1000 },
           { name: '--offset', type: 'int', default: 0 },
-          { name: '--status', type: 'enum', values: ['running', 'completed', 'stale'] },
+          { name: '--status', type: 'enum', values: ['running', 'completed'] },
           { name: '--time-by', type: 'enum', values: ['start', 'end'], default: 'start' },
           { name: '--from', type: 'int(ms)', desc: '窗口起点（Unix 毫秒，含）' },
           { name: '--to', type: 'int(ms)', desc: '窗口终点（Unix 毫秒，不含）' },
@@ -372,7 +386,7 @@ export function buildCapabilities(): unknown {
     knownLimits: [
       'SSE 订阅（/v1/events）、批量导出、修改 Ollama 配置/模型/服务重启不在本 CLI 范围。',
       '只读命令只用允许的 GET；不触发任务或推理、不写任何路由。',
-      '服务端 /v1/tasks 的 status 过滤当前仅支持 running/completed（stale 过滤待服务端枚举扩展）；CLI 的 --status stale 会原样传给服务端、由服务端决定。',
+      '服务端 /v1/tasks 的 status 过滤当前仅支持 running/completed；stale 任务状态在列表响应里可见（status 字段），但不能作为 --status 过滤值（服务端枚举未扩展，CLI 会在客户端拦下并报参数错）。',
       'stats 无时间窗参数（统计窗=保留期）；by-endpoint/slow 支持 --from/--to（end_ts 窗口）。',
       '任务详情默认剔除 raw 与 HTTP 来源字段；--show-raw/--show-http 显式开启（受授权诊断）。',
       '目标实例部署版本经 /v1/version 获取；老宿主无此路由时显式报 unknown，不用客户端版本冒充。',

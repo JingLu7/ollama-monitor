@@ -347,6 +347,50 @@ describe('CLI-2 status：三态区分 + 观测时间 + 版本', () => {
     }
   })
 
+  it('running 任务不在第一页（start_ts 更旧）→ runningTasks/state 仍正确（审查修复 finding 2）', async () => {
+    // 原缺口：status 只拉 limit=1（start_ts 最新 1 条）再前端 filter，
+    // 较老的 running 任务被挤出第一页时 runningTasks=0、误报 inference-idle。
+    // 独立库：running 任务 start_ts 最旧，两条更新的 completed 挤掉它的第一页位置。
+    const root2 = new Context()
+    const child = root2.plugin(() => {})
+    child.ctx.reflect.provide('webServer', { register() {} })
+    const svc2 = new OllamaMonitor(child.ctx, { retentionDays: 7, dbPath: join(dir, 'paged-running.sqlite'), staleAfterMinutes: 30 })
+    svc2.stopJournal()
+    // running：start_ts 最旧（会被更新的任务挤出 limit=1 窗口）。
+    upsertTask(svc2.db, { taskId: 9201, startTs: TODAY_0900, endTs: null, status: 'running', createdTs: TODAY_0900, lastEventTs: TODAY_0900 + 60_000 })
+    // 两条更新的 completed（start_ts 更晚，按 start_ts DESC 排在第一页）。
+    upsertTask(svc2.db, { taskId: 9202, startTs: TODAY_0900 + 3600_000, endTs: TODAY_0900 + 3660_000, status: 'completed', createdTs: TODAY_0900 + 3600_000, lastEventTs: TODAY_0900 + 3660_000 })
+    upsertTask(svc2.db, { taskId: 9203, startTs: TODAY_0900 + 7200_000, endTs: TODAY_0900 + 7260_000, status: 'completed', createdTs: TODAY_0900 + 7200_000, lastEventTs: TODAY_0900 + 7260_000 })
+    const requestLog: { method: string; path: string }[] = []
+    const server = createServer((req, res) => {
+      requestLog.push({ method: req.method ?? '?', path: (req.url ?? '').split('?')[0] ?? '' })
+      dispatchRoute(req, res, {
+        db: svc2.db, busy: svc2.busy, retentionMs: svc2.retentionMs,
+        rowToTask: (row) => svc2.rowToTask(row),
+        journal: () => svc2.journal.journalStateSnapshot(),
+        version: () => ({ version: '9.9.9-test', commit: null }),
+      })
+    })
+    server.listen(0, '127.0.0.1')
+    await new Promise<void>((r) => server.once('listening', () => r()))
+    const port = (server.address() as AddressInfo).port
+    try {
+      const r = await runCli(['status', '--json'], { OLLAMA_MONITOR_BASE_URL: `http://127.0.0.1:${port}` })
+      expect(r.code).toBe(0)
+      const s = r.json as { state: string; busy: boolean; runningTasks: number; totalTasks: number }
+      // runningTasks 走 status=running 过滤的全量 total，不受第一页窗口影响。
+      expect(s.busy).toBe(false)
+      expect(s.runningTasks).toBe(1)
+      expect(s.state).toBe('inference-busy')
+      expect(s.totalTasks).toBe(3)
+      expectReadOnly(requestLog)
+    } finally {
+      await new Promise<void>((r) => server.close(() => r()))
+      svc2.disposed = true
+      root2.fiber.dispose()
+    }
+  })
+
   it('journal down → monitor-down；degraded → monitor-degraded（不伪装健康）', async () => {
     // 两个假 journal 快照的 server（不真启动 journalctl）。
     for (const [jStatus, wantState] of [['down', 'monitor-down'], ['reconnecting', 'monitor-down'], ['degraded', 'monitor-degraded']] as const) {
@@ -401,6 +445,29 @@ describe('CLI-2 status：三态区分 + 观测时间 + 版本', () => {
       expect(r.stderr).toContain('无法连接')
       expect(Date.now() - t0).toBeLessThan(15_000)
     } finally {
+      await new Promise<void>((r) => server.close(() => r()))
+    }
+  })
+
+  it('超时覆盖响应体阶段：响应头已发、body 停滞 → --timeout 生效退出 4（审查修复 finding 1）', async () => {
+    // 原缺口：getJson 在拿到响应头后就 clearTimeout，res.text() 无限挂起，
+    // --timeout 只覆盖到响应头阶段。这里 server 立即写响应头（200 +
+    // content-length 大于实际发送量）后停滞不发 body，CLI 应在 ~1s 内超时退出 4。
+    const server = createServer((_req, res) => {
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': '100000' })
+      res.write('{"partial":') // 只发不完整 body，剩余 99991 字节永不发送
+    })
+    server.listen(0, '127.0.0.1')
+    await new Promise<void>((r) => server.once('listening', () => r()))
+    const port = (server.address() as AddressInfo).port
+    const t0 = Date.now()
+    try {
+      const r = await runCli(['status', '--json', '--timeout', '1000'], { OLLAMA_MONITOR_BASE_URL: `http://127.0.0.1:${port}` })
+      expect(r.code).toBe(4)
+      expect(r.stderr).toContain('无法连接')
+      expect(Date.now() - t0).toBeLessThan(15_000)
+    } finally {
+      server.closeAllConnections()
       await new Promise<void>((r) => server.close(() => r()))
     }
   })
@@ -514,6 +581,16 @@ describe('CLI-3 tasks list：分页/筛选/跨午夜/2 页/脱敏/只读', () =>
         expect(r.stderr.length, args.join(' ')).toBeGreaterThan(0)
       }
       expect(ts.requestLog).toHaveLength(0) // 参数错在客户端拦下，不打服务端
+    } finally { await ts.close() }
+  })
+
+  it('--status stale 客户端拦截（服务端枚举仅 running/completed，不发必 400 的请求；审查修复 finding 3）', async () => {
+    const ts = await startServer()
+    try {
+      const r = await runCli(['tasks', 'list', '--status', 'stale', '--json'], { OLLAMA_MONITOR_BASE_URL: ts.baseUrl })
+      expect(r.code).toBe(2)
+      expect(r.stderr).toContain('status')
+      expect(ts.requestLog).toHaveLength(0) // 客户端拦下，不打服务端（否则必 400）
     } finally { await ts.close() }
   })
 

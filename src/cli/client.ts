@@ -61,8 +61,21 @@ export async function getJson(opts: CliClientOptions, path: string, params: Reco
     const msg = e instanceof Error ? e.message : String(e)
     throw new CliError('connect', `无法连接目标实例 ${opts.baseUrl}：${msg}`)
   }
-  clearTimeout(timer)
-  const text = await res.text().catch(() => '')
+  // 审查修复（finding 1）：超时覆盖整个请求生命周期——响应头之后还要读
+  // 响应体，目标实例发出响应头后停滞 body 时 AbortController 仍须能中止；
+  // 原实现在拿到响应头就 clearTimeout，res.text() 会无限挂起，--timeout
+  // 只覆盖到响应头阶段。故 clearTimeout 移到 res.text() 完成之后
+  // （fetch 已 settle，abort 不再生效；finally 保证异常路径也清除）。
+  let text = ''
+  try {
+    text = await res.text()
+  } catch (e) {
+    // 读取阶段被中止/连接断开 → 按 connect 类错误处理（与 fetch 失败同口径，
+    // 退出码 4）；超时触发时 message 为 abort 信号错误。
+    throw new CliError('connect', `无法连接目标实例 ${opts.baseUrl}：读取响应体失败：${e instanceof Error ? e.message : String(e)}`)
+  } finally {
+    clearTimeout(timer)
+  }
   let body: unknown = null
   if (text !== '') {
     try {
