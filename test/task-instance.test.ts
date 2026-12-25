@@ -408,6 +408,49 @@ describe('TI-6 实例 id 分配规则', () => {
   })
 })
 
+// ---- TI-9 首见恒等分配撞历史重启分配的实例 id（issue #32）----
+
+describe('TI-9 首见恒等分配冲突回退（issue #32）', () => {
+  it('上游 id 撞上历史重启分配的实例 id → 不覆盖旧行，回退 max+1', () => {
+    const s = fresh('ti9.sqlite')
+    // ① 首见上游 100 → 实例 100（恒等）。
+    feed(s, taskStartLine(100, T0))
+    feed(s, releaseLine(100, T0 + 1000, 50))
+    // ② 上游 100 重启 → 新实例 101（max+1），running。
+    feed(s, taskStartLine(100, T0 + 2000))
+    // 占用者（实例 101）此时已有 task-start 落的 raw 行；记下条数。
+    const rawBefore = getRawLines(s.db, 101).length
+    expect(rawBefore).toBeGreaterThan(0)
+    // ③ 上游计数器 later 走到 101（全新任务 101 首见）：
+    //    修复前 upsertTask 走 ON CONFLICT(task_id) 静默改写实例 101（上游 100 的
+    //    重启实例）；修复后冲突检测命中 → 回退 max+1 = 102。
+    feed(s, taskStartLine(101, T0 + 3000))
+
+    // 旧行（上游 100 的重启实例）原样：未被新任务改写。
+    const row101 = s.db.prepare('SELECT * FROM tasks WHERE task_id = 101').get() as { ollama_task_id: number; status: string; start_ts: number; end_ts: number | null }
+    expect(row101.ollama_task_id).toBe(100)
+    expect(row101.status).toBe('running')
+    expect(row101.start_ts).toBe(T0 + 2000)
+    expect(row101.end_ts).toBeNull()
+    // 新任务 101 的实例 id 回退 max+1，落库 102。
+    const mem101 = s.tasks.get(101)!
+    expect(mem101.taskId).toBe(102)
+    expect(mem101.ollamaTaskId).toBe(101)
+    const row102 = s.db.prepare('SELECT * FROM tasks WHERE task_id = 102').get() as { ollama_task_id: number; status: string }
+    expect(row102.ollama_task_id).toBe(101)
+    expect(row102.status).toBe('running')
+    // 上游 100 的两个实例都完整（100 首见恒等 + 101 重启），详情可达。
+    const rows100 = rowsFor(s.db, 100)
+    expect(rows100.length).toBe(2)
+    expect(rows100[0]!.task_id).toBe(100)
+    expect(rows100[1]!.task_id).toBe(101)
+    // 占用者的 raw 行原地不动（仍挂实例 101，条数只增不减、不属新任务）。
+    const rawAfter = getRawLines(s.db, 101)
+    expect(rawAfter.length).toBe(rawBefore)
+    for (const r of rawAfter) expect(r.line).toContain('task 100')
+  })
+})
+
 // ---- TI-8 详情路由双解释：上游 id 与实例 id 都可直达 ----
 
 describe('TI-8 详情路由兼容上游 id 与实例 id', () => {

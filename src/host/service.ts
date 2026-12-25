@@ -29,7 +29,7 @@ import {
   deleteOldTasksReturningIds, deleteOldRaw, migrateFromBak,
   insertAnomaly, ANOMALY_TASK_ID_UNATTRIBUTED,
   insertGpuSample, deleteOldGpuSamples, insertMetric,
-  getCurrentTaskInstance, allocateTaskInstanceId,
+  getCurrentTaskInstance, allocateTaskInstanceId, getTask,
 } from '../store.ts'
 import { parseLine } from '../parser.ts'
 import { ModelLoadTracker } from '../model-load.ts'
@@ -910,10 +910,29 @@ export class OllamaMonitor extends Service {
    * - `fresh=false`（重启检测命中，DB 已有该上游 id 的旧实例）：取
    *   max(task_id)+1 分配新实例 id（allocateTaskInstanceId）。
    * 内存 Map 以 taskId（上游 id）为键 set；taskInstanceId 承载实例 id。
+   *
+   * issue #32（恒等分配冲突回退）：fresh 恒等分配前查冲突——上游 id 撞上了历史
+   * 重启实例分配的 task_id（重启 max+1 与首见恒等共用 task_id 主键、互不校验，
+   * 上游计数器 later 走到已分配数字时该 id 行无本上游 id → 判首见，upsertTask
+   * 走 ON CONFLICT 静默覆盖旧任务行、旧数据丢失）→ 回退 allocateTaskInstanceId
+   * 取 max+1。占用者（旧实例行及其 task_raw）原样保留，经其自己的上游 id
+   * 详情路径仍可达。
    */
   private createInstance(taskId: number, now: number, fresh: boolean): MemoryTask {
     // 实例 id：首见恒等；重启命中取 max+1。
-    const instanceId = fresh ? taskId : allocateTaskInstanceId(this.db)
+    let instanceId = fresh ? taskId : allocateTaskInstanceId(this.db)
+    if (fresh) {
+      // issue #32：首见恒等分配前查冲突——task_id 已被**其他上游 id** 的实例
+      // 占用（历史重启 max+1 分配）时不能恒等覆盖（upsertTask ON CONFLICT 会
+      // 静默改写旧行、旧数据丢失）→ 回退 allocateTaskInstanceId 取 max+1。
+      // 占用行无本上游 id 的实例（否则 getOrCreateTask 已先查到、不会走到首见），
+      // 旧行与它的 task_raw 都原样保留，详情按占用者上游 id 仍可达。
+      const occupant = getTask(this.db, instanceId)
+      if (occupant !== null && (occupant.ollama_task_id ?? occupant.task_id) !== taskId) {
+        console.log(`ollama-monitor: instance id ${instanceId} (upstream ${taskId}) collides with an existing task of upstream ${occupant.ollama_task_id ?? occupant.task_id}; allocating max+1 instead (issue #32)`)
+        instanceId = allocateTaskInstanceId(this.db)
+      }
+    }
     const task: MemoryTask = {
       taskId: instanceId,
       startTs: 0, endTs: null, status: 'running',
