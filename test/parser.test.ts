@@ -223,9 +223,11 @@ describe('缺陷固化（当前行为，待修复）', () => {
     expect(e!.taskId).toBeNull()
     expect(e!.data.text).toBe('repeat_last_n = 64, repeat_penalty = 1.000')
   })
-  it('ts=null 行 → 事件仍返回但 ts 为 null（insertRawLine 会因 NOT NULL 抛错被吞）', () => {
-    // 当前行为：畸形时间戳行 → 事件返回但 ts: null；index.js insertRawLine 的
-    // NOT NULL 约束会抛错被 catch 吞掉，原始行静默丢失（意见书 §2.4）。
+  it('ts=null 行 → 事件仍返回但 ts 为 null（issue #34 后 raw 路径显式拒写，不再靠约束抛错）', () => {
+    // 行为：畸形时间戳行 → 事件返回但 ts: null。issue #34 前：insertRawLine
+    // 依赖 NOT NULL 约束抛错被 catch 吞掉，原始行无声丢失；现 raw 路径
+    // （service.processLine）显式跳过 + insertRawLine 显式拒写并记日志，
+    // 不再依赖约束抛错（parser 层行为不变，仍返回 ts=null 事件）。
     const e = parseLine(DEFECTS[0]!, NOW)
     expect(e).not.toBeNull()
     expect(e?.ts).toBeNull()
